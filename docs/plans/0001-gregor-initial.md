@@ -42,7 +42,9 @@ alpha < beta < rc < stable
 ```
 
 - The config lists pre-release channels in ascending order. `stable` is implicit and
-  always ranks highest.
+  always ranks highest. The order must also be ascending SemVer precedence (ASCII order
+  of the names, e.g. `alpha < beta < rc`), so that channel rank and version precedence
+  never disagree; config validation rejects other orders.
 - A release is `(version, channel, commit)`. Its channel comes from the SemVer pre-release
   identifier (`1.1.0-beta.2` → channel `beta`, counter `2`; `1.1.0` → `stable`).
 - Releases come from tags that match the configured tag template (default
