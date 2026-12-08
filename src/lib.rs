@@ -9,6 +9,7 @@ pub mod context;
 pub mod forge;
 pub mod git;
 pub mod planner;
+pub mod publish;
 pub mod release;
 pub mod report;
 pub mod updaters;

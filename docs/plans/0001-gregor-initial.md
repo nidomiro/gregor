@@ -329,37 +329,69 @@ sequenceDiagram
 - Computes the release for `--channel` without writing anything.
 - Output: version, tag, baseline, rendered release entry, and a diff of every file change.
   Text, `--output json`, and in GitHub Actions also the job summary.
-- Writes `version` and `sha` to `$GITHUB_OUTPUT` so the release job can verify them.
+- Writes `release_planned`, `version`, `tag`, and `sha` to `$GITHUB_OUTPUT` so the
+  release job can verify them.
+- A release of the requested channel that is already tagged at `HEAD` (or at `HEAD`'s
+  release commit, see resume in §8.2) is shown as that release, marked as tagged,
+  instead of planning a new one. `plan` stays offline, so it cannot tell whether the
+  GitHub Release exists; `release` then either finishes it or reports "already
+  released". This keeps `plan` and `release` in agreement, so `--expect-version` from
+  the plan always matches.
+- `--fail-if-empty`: "nothing to release" exits with code 1 (after writing the CI
+  outputs); without it the exit code is 0 and `release_planned=false`.
 
 ### 8.2 `gregor release`
 
 - Inputs: `--channel` (required), `--release-as`, `--expect-version`, `--expect-sha`,
-  `--dry-run`.
-- Preconditions: clean working tree, on a branch matching `release.branches` (not
-  detached), full history and tags fetched (`fetch-depth: 0`). Each violation produces a
-  clear error.
+  `--remote` (default `origin`), `--fail-if-empty` (as in §8.1), `--dry-run`.
+- Preconditions, all checked before anything is written: clean working tree, on a
+  branch matching `release.branches` (not detached), full history and tags fetched
+  (`fetch-depth: 0`), an API token (`GITHUB_TOKEN`, else `GH_TOKEN`), and a GitHub
+  repository named by the remote's fetch URL. Each violation produces a clear error.
+  The API base is `GITHUB_API_URL` (set by GitHub Actions), default
+  `https://api.github.com`.
 - `--expect-*`: if `HEAD` differs from the approved sha, or the recomputed version
   differs from the approved one, gregor aborts before writing anything. The approval is
   therefore always for exactly what gets released.
-- Steps: plan → apply file updates → commit with trailer `Gregor-Release: <version>` →
-  annotated tag → atomic push → GitHub Release → CI outputs.
+- Steps: plan → apply file updates → commit `chore(release): <tag>` with trailer
+  `Gregor-Release: <version>` → annotated tag (message `<tag>`) → atomic push → GitHub
+  Release → CI outputs.
 - **No file changes** (no `[[files]]` configured, or none applies to the channel):
   no commit. gregor tags `HEAD` and pushes only the tag. Branch protection is then not
   involved.
-- **Resumable**: if the planned tag already exists on the remote and points at `HEAD`,
-  and its GitHub Release is missing (e.g. the API call failed), a rerun only creates
-  the missing GitHub Release and emits the outputs.
+- **Push rejected or failing**: gregor deletes the local tag and moves the branch back
+  to the original `HEAD` (`git reset --keep`), so a rerun starts from the same state.
+  A rejection because the branch or tag moved says "rerun the release"; a refusal by
+  the remote (hook, branch protection) shows git's per-ref message.
+- **Resumable**: a release of the requested channel that is already tagged takes
+  precedence over planning a new one. It counts when its tag is at `HEAD`, or at
+  `HEAD`'s release commit (a `Gregor-Release` commit for that version whose only parent
+  is `HEAD`): that is what "re-run failed jobs" checks out after a release that made a
+  commit, because CI checks out the commit the release was planned for. The tag must
+  be on the remote at the same commit (else an error says how to fix it). Then:
+  - GitHub Release missing (e.g. the API call failed): gregor moves the branch to the
+    release commit if needed and only creates the GitHub Release; outputs as for a new
+    release.
+  - GitHub Release present: "already released", `release_created=false`, exit code 0.
+  - Only the requested channel counts: on a commit tagged `1.1.0-rc.1`,
+    `--channel stable` still plans the promotion to `1.1.0`.
+- `--dry-run` runs every check (including the GitHub Release lookup of a tagged
+  release) and prints the plan, the file diffs, and the steps it would take. It writes
+  nothing, not even CI outputs.
 
 ### 8.3 GitHub Release
 
-- Title and tag `v<version>`, body = the rendered release entry (§7.1).
+- Title and tag `v<version>`, body = the rendered release entry (§7.1), exactly as
+  `gregor plan` previews it (including its `##` heading with compare link and date).
 - `prerelease = channel != stable`.
 - `make_latest = true` only if the version is the highest stable version in the whole
   repo. A hotfix `1.0.1` released after `1.1.0` therefore does not become "Latest".
 
 ### 8.4 CI signal
 
-- `$GITHUB_OUTPUT`: `release_created`, `version`, `tag`, `channel`, `prerelease`, `sha`.
+- `$GITHUB_OUTPUT`: `release_created`, `version`, `tag`, `channel`, `prerelease`, `sha`
+  (the tagged commit), plus a job summary. Nothing to release: `release_created=false`
+  and `channel` only.
 - `--output json` on stdout carries the same data for any other CI.
 - Default setup: build and publish run in later steps/jobs of the same workflow,
   gated on `release_created`. Alternatively, a separate tag-triggered workflow can do
@@ -438,7 +470,8 @@ git switch -c hotfix/1.0 v1.0.0
 | `gregor release`   | §8.2                                                           |
 | `gregor init`      | write a starter `gregor.toml`, detect existing tags            |
 
-Global flags: `--config`, `--dry-run`, `--output {text,json}`, `-v`.
+Global flags: `--config`, `--output {text,markdown,json}`, `-v`. `--dry-run` belongs to
+`release` (`plan` never writes, `bump` only writes files).
 
 ## 10. Architecture
 

@@ -5,7 +5,7 @@ use std::fs::OpenOptions;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-use crate::report::PlanReport;
+use crate::report::{PlanReport, ReleaseReport};
 
 #[derive(Debug, thiserror::Error)]
 pub enum CiError {
@@ -79,6 +79,27 @@ pub fn plan_outputs(report: &PlanReport) -> Vec<(&'static str, String)> {
         outputs.push(("version", release.version.clone()));
         outputs.push(("tag", release.tag.clone()));
         outputs.push(("sha", report.sha.clone()));
+    }
+    outputs
+}
+
+/// Step outputs of `gregor release` (§8.4): `release_created` and `channel`, and when
+/// there is a release also `version`, `tag`, `prerelease`, and `sha` (the tagged
+/// commit).
+pub fn release_outputs(report: &ReleaseReport) -> Vec<(&'static str, String)> {
+    let mut outputs = vec![("release_created", report.release_created.to_string())];
+    if let Some(version) = &report.version {
+        outputs.push(("version", version.clone()));
+    }
+    if let Some(tag) = &report.tag {
+        outputs.push(("tag", tag.clone()));
+    }
+    outputs.push(("channel", report.channel.clone()));
+    if let Some(prerelease) = report.prerelease {
+        outputs.push(("prerelease", prerelease.to_string()));
+    }
+    if let Some(sha) = &report.sha {
+        outputs.push(("sha", sha.clone()));
     }
     outputs
 }

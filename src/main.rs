@@ -8,11 +8,12 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use gregor::changelog;
 use gregor::ci::{self, GitHubActions};
 use gregor::config::{self, Config, ConfigError};
-use gregor::context::Context;
-use gregor::git::GitCli;
-use gregor::planner::{PlanOutcome, ReleasePlan};
-use gregor::report::{self, BumpReport, PlanReport, PlannedRelease};
-use gregor::updaters::{FileChange, plan_file_updates};
+use gregor::context::{Context, NextRelease};
+use gregor::forge::github::{GitHub, RepoSlug};
+use gregor::git::{GitCli, Repo as _};
+use gregor::planner::PlanOutcome;
+use gregor::publish::{self, ReleaseOptions};
+use gregor::report::{self, BumpReport, PlanReport, PlannedRelease, ReleaseStatus};
 use gregor::version::STABLE;
 
 /// Versions and releases applications in git repositories based on Conventional Commits.
@@ -39,10 +40,13 @@ struct Cli {
 enum Command {
     /// Show the next release: version, tag, file changes, and release notes.
     /// Writes nothing, except step outputs and job summary in GitHub Actions.
-    Plan(ReleaseArgs),
+    Plan(PlanArgs),
     /// Write the next release's version into the configured files.
     /// No commit, no tag, no push.
     Bump(ReleaseArgs),
+    /// Release: update files, commit (if files change), tag, push atomically, and
+    /// create the GitHub Release. Needs GITHUB_TOKEN (or GH_TOKEN).
+    Release(ReleaseCommandArgs),
     /// Print release notes of the next release, or of past releases with --all or --since.
     Changelog(ChangelogArgs),
 }
@@ -56,6 +60,47 @@ struct ReleaseArgs {
     /// Release exactly this `major.minor.patch` version
     #[arg(long, value_name = "VERSION")]
     release_as: Option<semver::Version>,
+}
+
+#[derive(Debug, Args)]
+struct PlanArgs {
+    #[command(flatten)]
+    release: ReleaseArgs,
+
+    /// Exit with code 1 when there is nothing to release
+    #[arg(long)]
+    fail_if_empty: bool,
+}
+
+#[derive(Debug, Args)]
+struct ReleaseCommandArgs {
+    /// `stable` or a configured pre-release channel
+    #[arg(long)]
+    channel: String,
+
+    /// Release exactly this `major.minor.patch` version
+    #[arg(long, value_name = "VERSION")]
+    release_as: Option<semver::Version>,
+
+    /// Abort before writing anything unless the release gets this version
+    #[arg(long, value_name = "VERSION")]
+    expect_version: Option<String>,
+
+    /// Abort before writing anything unless HEAD is this commit (full hash)
+    #[arg(long, value_name = "SHA")]
+    expect_sha: Option<String>,
+
+    /// Remote to push to; its URL names the GitHub repository
+    #[arg(long, default_value = "origin")]
+    remote: String,
+
+    /// Exit with code 1 when there is nothing to release
+    #[arg(long)]
+    fail_if_empty: bool,
+
+    /// Run all checks and show what would happen, but write nothing
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Debug, Args)]
@@ -85,6 +130,7 @@ fn main() -> ExitCode {
     let result = match &cli.command {
         Command::Plan(args) => plan(&cli, args),
         Command::Bump(args) => bump(&cli, args),
+        Command::Release(args) => release(&cli, args),
         Command::Changelog(args) => changelog(&cli, args),
     };
     match result {
@@ -96,23 +142,28 @@ fn main() -> ExitCode {
     }
 }
 
-fn plan(cli: &Cli, args: &ReleaseArgs) -> anyhow::Result<()> {
+fn plan(cli: &Cli, args: &PlanArgs) -> anyhow::Result<()> {
     let (repo, config) = open(cli)?;
     let context = load_context(cli, &repo, &config)?;
+    let channel = &args.release.channel;
     let mut warnings: Vec<String> = context.warnings().iter().map(ToString::to_string).collect();
-    let release = match context.plan(&args.channel, args.release_as.clone())? {
-        PlanOutcome::Release(plan) => {
+    let release = match context.next(channel, args.release.release_as.clone())? {
+        NextRelease::Planned(plan) => {
             warnings.extend(plan.warnings.iter().map(ToString::to_string));
-            let file_changes = file_changes(&repo, &config, &plan)?;
+            let file_changes = publish::file_changes(repo.root(), &config, &plan.version)?;
             let entry = context.planned_entry(&plan, today());
             Some(PlannedRelease::new(&plan, entry, &file_changes))
         }
-        PlanOutcome::NothingToRelease => None,
+        NextRelease::Tagged(tagged) => {
+            let entry = context.released_entry(&tagged.release)?;
+            Some(PlannedRelease::tagged(&tagged, entry))
+        }
+        NextRelease::Nothing => None,
     };
     print_warnings(&warnings);
     let report = PlanReport {
         release_planned: release.is_some(),
-        channel: args.channel.clone(),
+        channel: channel.clone(),
         sha: context.head().0.clone(),
         release,
         warnings,
@@ -126,8 +177,89 @@ fn plan(cli: &Cli, args: &ReleaseArgs) -> anyhow::Result<()> {
     let actions = GitHubActions::from_env();
     actions.write_outputs(&ci::plan_outputs(&report))?;
     actions.write_summary(&report::render_plan_markdown(&report))?;
+    if !report.release_planned && args.fail_if_empty {
+        return Err(nothing_to_release(channel));
+    }
     print!("{stdout}");
     Ok(())
+}
+
+fn release(cli: &Cli, args: &ReleaseCommandArgs) -> anyhow::Result<()> {
+    let (repo, config) = open(cli)?;
+    // Everything the GitHub Release needs is checked before anything is written.
+    let token = github_token()?;
+    let slug = github_repository(&repo, &args.remote)?;
+    verbose(cli, &format!("GitHub Releases of {}", slug.web_url()));
+    let context = load_context(cli, &repo, &config)?;
+    let api = std::env::var("GITHUB_API_URL")
+        .ok()
+        .filter(|url| !url.is_empty());
+    let options = ReleaseOptions {
+        channel: &args.channel,
+        release_as: args.release_as.clone(),
+        expect_version: args.expect_version.as_deref(),
+        expect_sha: args.expect_sha.as_deref(),
+        remote: &args.remote,
+        dry_run: args.dry_run,
+        date: today(),
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| anyhow!("cannot start the async runtime: {error}"))?;
+    let report = runtime.block_on(async {
+        let forge = match &api {
+            Some(url) => GitHub::with_base_uri(token, slug, url)?,
+            None => GitHub::new(token, slug)?,
+        };
+        anyhow::Ok(publish::release(&context, &repo, repo.root(), &config, &forge, &options).await?)
+    })?;
+    print_warnings(&report.warnings);
+    let stdout = match cli.output.unwrap_or(OutputFormat::Text) {
+        OutputFormat::Text => report::render_release_text(&report),
+        OutputFormat::Markdown => report::render_release_markdown(&report),
+        OutputFormat::Json => format!("{}\n", serde_json::to_string_pretty(&report)?),
+    };
+    // CI files first: when writing them fails, nothing reads as a successful release.
+    if !report.dry_run {
+        let actions = GitHubActions::from_env();
+        actions.write_outputs(&ci::release_outputs(&report))?;
+        actions.write_summary(&report::render_release_markdown(&report))?;
+    }
+    if report.status == ReleaseStatus::NothingToRelease && args.fail_if_empty {
+        return Err(nothing_to_release(&args.channel));
+    }
+    print!("{stdout}");
+    Ok(())
+}
+
+fn nothing_to_release(channel: &str) -> anyhow::Error {
+    anyhow!("nothing to release in channel `{channel}` (--fail-if-empty)")
+}
+
+/// The API token for GitHub: `GITHUB_TOKEN`, else `GH_TOKEN`.
+fn github_token() -> anyhow::Result<String> {
+    ["GITHUB_TOKEN", "GH_TOKEN"]
+        .into_iter()
+        .find_map(|key| std::env::var(key).ok().filter(|token| !token.is_empty()))
+        .ok_or_else(|| {
+            anyhow!(
+                "creating the GitHub Release needs an API token; set GITHUB_TOKEN (or GH_TOKEN)"
+            )
+        })
+}
+
+/// The GitHub repository named by the fetch URL of `remote`.
+fn github_repository(repo: &GitCli, remote: &str) -> anyhow::Result<RepoSlug> {
+    let url = repo
+        .remote_url(remote)?
+        .ok_or_else(|| anyhow!("there is no remote `{remote}` to release to"))?;
+    RepoSlug::from_remote_url(&url).map_err(|_| {
+        anyhow!(
+            "remote `{remote}` ({url}) is not a GitHub repository; gregor release creates \
+             GitHub Releases"
+        )
+    })
 }
 
 fn bump(cli: &Cli, args: &ReleaseArgs) -> anyhow::Result<()> {
@@ -137,7 +269,7 @@ fn bump(cli: &Cli, args: &ReleaseArgs) -> anyhow::Result<()> {
     let report = match context.plan(&args.channel, args.release_as.clone())? {
         PlanOutcome::Release(plan) => {
             warnings.extend(plan.warnings.iter().map(ToString::to_string));
-            let file_changes = file_changes(&repo, &config, &plan)?;
+            let file_changes = publish::file_changes(repo.root(), &config, &plan.version)?;
             for change in &file_changes {
                 let path = repo.root().join(&change.path);
                 fs::write(&path, &change.after)
@@ -274,17 +406,6 @@ fn load_context<'a>(
         }
     }
     Ok(context)
-}
-
-/// File changes for the planned version, reading files from the working tree.
-fn file_changes(
-    repo: &GitCli,
-    config: &Config,
-    plan: &ReleasePlan,
-) -> anyhow::Result<Vec<FileChange>> {
-    Ok(plan_file_updates(&config.files, &plan.version, |path| {
-        fs::read_to_string(repo.root().join(path))
-    })?)
 }
 
 /// Date for the planned release: today in the local time zone.

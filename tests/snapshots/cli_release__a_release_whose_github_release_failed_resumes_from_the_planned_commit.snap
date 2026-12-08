@@ -1,0 +1,24 @@
+---
+source: tests/cli_release.rs
+expression: "redact_today(&resumed.stdout, &before,\n&after).replace(&release, \"[release]\").replace(&release[..7], \"[release]\")"
+---
+Status:          published the missing GitHub Release
+Version:         1.1.0-rc.1
+Tag:             v1.1.0-rc.1
+Channel:         rc
+Prerelease:      yes
+Latest:          no
+Commit:          [release]
+GitHub Release:  https://github.com/acme/widget/releases/tag/v1.1.0-rc.1
+
+Steps:
+  1. move `main` to the release commit [release]
+  2. create GitHub Release `v1.1.0-rc.1` (prerelease, not latest)
+
+Release entry:
+
+## [1.1.0-rc.1](https://github.com/acme/widget/compare/v1.0.0...v1.1.0-rc.1) ([today])
+
+### Features
+
+* batch loading ([0a95339](https://github.com/acme/widget/commit/0a95339606a385909e93117c192de5cf52e247c5))

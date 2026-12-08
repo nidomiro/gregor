@@ -1,6 +1,6 @@
 ---
 source: tests/cli_plan.rs
-expression: "run.stdout.replace(&today(), \"[today]\").replace(&repo.head(), \"[head]\")"
+expression: "redact_today(&run.stdout, &before, &after).replace(&repo.head(), \"[head]\")"
 ---
 {
   "release_planned": true,
@@ -20,6 +20,7 @@ expression: "run.stdout.replace(&today(), \"[today]\").replace(&repo.head(), \"[
       "tag": "v1.1.0",
       "commit": "f223367f33ab476ffbecd0b01364335d7efc4ac2"
     },
+    "tagged_commit": null,
     "file_changes": [
       {
         "path": "gradle.properties",

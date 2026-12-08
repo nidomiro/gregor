@@ -1,0 +1,36 @@
+---
+source: tests/cli_release.rs
+expression: "redact_today(&run.stdout, &before,\n&after).replace(&release, \"[release]\").replace(&planned, \"[planned]\")"
+---
+Status:          released
+Version:         1.1.0-rc.1
+Tag:             v1.1.0-rc.1
+Channel:         rc
+Prerelease:      yes
+Latest:          no
+Commit:          [release]
+GitHub Release:  https://github.com/acme/widget/releases/tag/v1.1.0-rc.1
+
+Steps:
+  1. update `gradle.properties`
+  2. commit `chore(release): v1.1.0-rc.1` on `main`
+  3. tag the release commit as `v1.1.0-rc.1`
+  4. push `main` and `v1.1.0-rc.1` to `origin` atomically
+  5. create GitHub Release `v1.1.0-rc.1` (prerelease, not latest)
+
+File changes:
+
+--- a/gradle.properties
++++ b/gradle.properties
+@@ -1,2 +1,2 @@
+ group=com.acme
+-version=1.0.0
++version=1.1.0-rc.1
+
+Release entry:
+
+## [1.1.0-rc.1](https://github.com/acme/widget/compare/v1.0.0...v1.1.0-rc.1) ([today])
+
+### Features
+
+* batch loading ([#12](https://github.com/acme/widget/pull/12)) ([bbd50ac](https://github.com/acme/widget/commit/[planned]))

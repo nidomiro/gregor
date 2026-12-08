@@ -6,6 +6,7 @@
 #![allow(dead_code, reason = "each test binary uses a different subset")]
 
 use std::cell::Cell;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -13,8 +14,8 @@ use std::process::Command;
 use tempfile::TempDir;
 
 /// Variables that would point git at another repository, inject config, limit
-/// repository discovery, or make gregor write CI files.
-const REMOVED_ENV: [&str; 8] = [
+/// repository discovery, make gregor write CI files, or talk to GitHub.
+const REMOVED_ENV: [&str; 11] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
@@ -23,6 +24,9 @@ const REMOVED_ENV: [&str; 8] = [
     "GIT_CEILING_DIRECTORIES",
     "GITHUB_OUTPUT",
     "GITHUB_STEP_SUMMARY",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
+    "GITHUB_API_URL",
 ];
 
 /// 2024-01-01T12:00:00Z
@@ -136,7 +140,7 @@ impl TestRepo {
     }
 
     /// Runs the gregor binary in the repository root with extra environment variables.
-    pub fn gregor_with_env(&self, args: &[&str], env: &[(&str, &Path)]) -> Run {
+    pub fn gregor_with_env(&self, args: &[&str], env: &[(&str, &OsStr)]) -> Run {
         let mut command = Command::new(env!("CARGO_BIN_EXE_gregor"));
         isolated(command.current_dir(self.path()).args(args));
         for (key, value) in env {
@@ -159,6 +163,64 @@ impl TestRepo {
         let url = format!("file://{}", self.path().display());
         clone.git(&["clone", "--quiet", "--depth", "1", &url, "."]);
         clone
+    }
+}
+
+/// A bare repository on branch `main`, e.g. the `origin` of a [`TestRepo`].
+pub struct BareRepo {
+    dir: TempDir,
+}
+
+impl BareRepo {
+    pub fn new() -> Self {
+        let repo = Self {
+            dir: TempDir::new().expect("create temp dir"),
+        };
+        repo.git(&["init", "--quiet", "--bare", "--initial-branch=main"]);
+        repo
+    }
+
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    pub fn path_str(&self) -> &str {
+        self.path().to_str().expect("UTF-8 temp path")
+    }
+
+    /// Runs git; returns trimmed stdout.
+    pub fn git(&self, args: &[&str]) -> String {
+        let output = isolated(Command::new("git").arg("-C").arg(self.path()).args(args))
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .expect("UTF-8 output")
+            .trim_end()
+            .to_owned()
+    }
+
+    /// The commit `reference` points to (peeled), `None` if it does not exist.
+    pub fn resolve(&self, reference: &str) -> Option<String> {
+        let revision = format!("{reference}^{{commit}}");
+        let output = isolated(Command::new("git").arg("-C").arg(self.path()).args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &revision,
+        ]))
+        .output()
+        .expect("run git");
+        output.status.success().then(|| {
+            String::from_utf8(output.stdout)
+                .expect("UTF-8 output")
+                .trim_end()
+                .to_owned()
+        })
     }
 }
 

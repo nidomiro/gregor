@@ -1,0 +1,41 @@
+---
+source: tests/cli_release.rs
+expression: "bodies.join(\"\\n---\\n\\n\")"
+---
+## [1.1.0-beta.1](https://github.com/acme/widget/compare/v1.0.0...v1.1.0-beta.1) ([today])
+
+### Features
+
+* batch loading ([#12](https://github.com/acme/widget/pull/12)) ([short](https://github.com/acme/widget/commit/[sha]))
+
+---
+
+## [1.1.0-beta.2](https://github.com/acme/widget/compare/v1.1.0-beta.1...v1.1.0-beta.2) ([today])
+
+### Bug Fixes
+
+* keep the key order ([#13](https://github.com/acme/widget/pull/13)) ([short](https://github.com/acme/widget/commit/[sha]))
+
+---
+
+## [1.1.0-rc.1](https://github.com/acme/widget/compare/v1.0.0...v1.1.0-rc.1) ([today])
+
+### Features
+
+* batch loading ([#12](https://github.com/acme/widget/pull/12)) ([short](https://github.com/acme/widget/commit/[sha]))
+
+### Bug Fixes
+
+* keep the key order ([#13](https://github.com/acme/widget/pull/13)) ([short](https://github.com/acme/widget/commit/[sha]))
+
+---
+
+## [1.1.0](https://github.com/acme/widget/compare/v1.0.0...v1.1.0) ([today])
+
+### Features
+
+* batch loading ([#12](https://github.com/acme/widget/pull/12)) ([short](https://github.com/acme/widget/commit/[sha]))
+
+### Bug Fixes
+
+* keep the key order ([#13](https://github.com/acme/widget/pull/13)) ([short](https://github.com/acme/widget/commit/[sha]))

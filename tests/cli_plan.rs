@@ -169,8 +169,8 @@ fn writes_github_actions_outputs_and_job_summary() {
     let run = repo.gregor_with_env(
         &["plan", "--channel", "rc"],
         &[
-            ("GITHUB_OUTPUT", &output),
-            ("GITHUB_STEP_SUMMARY", &summary),
+            ("GITHUB_OUTPUT", output.as_os_str()),
+            ("GITHUB_STEP_SUMMARY", summary.as_os_str()),
         ],
     );
     let after = today();
@@ -191,6 +191,7 @@ fn writes_github_actions_outputs_and_job_summary() {
 fn github_actions_outputs_when_nothing_is_planned() {
     let repo = fresh_line();
     repo.git(&["reset", "--quiet", "--hard", "v1.1.0"]);
+    repo.commit("docs: typo");
     let ci = tempfile::TempDir::new().expect("create temp dir");
     let output = ci.path().join("output");
     let summary = ci.path().join("summary");
@@ -198,8 +199,8 @@ fn github_actions_outputs_when_nothing_is_planned() {
     let run = repo.gregor_with_env(
         &["plan"],
         &[
-            ("GITHUB_OUTPUT", &output),
-            ("GITHUB_STEP_SUMMARY", &summary),
+            ("GITHUB_OUTPUT", output.as_os_str()),
+            ("GITHUB_STEP_SUMMARY", summary.as_os_str()),
         ],
     );
 
@@ -215,6 +216,57 @@ fn github_actions_outputs_when_nothing_is_planned() {
             "# Release plan\n\nNothing to release in channel `stable`.\n".to_owned()
         )
     );
+}
+
+#[test]
+fn fail_if_empty_exits_with_1_after_writing_the_outputs() {
+    let repo = fresh_line();
+    repo.git(&["reset", "--quiet", "--hard", "v1.1.0"]);
+    repo.commit("docs: typo");
+    let ci = tempfile::TempDir::new().expect("create temp dir");
+    let output = ci.path().join("output");
+
+    let run = repo.gregor_with_env(
+        &["plan", "--fail-if-empty"],
+        &[("GITHUB_OUTPUT", output.as_os_str())],
+    );
+
+    assert_eq!(
+        (run, std::fs::read_to_string(&output).expect("outputs")),
+        (
+            Run {
+                code: 1,
+                stdout: String::new(),
+                stderr: "error: nothing to release in channel `stable` (--fail-if-empty)\n".into(),
+            },
+            "release_planned=false\n".to_owned()
+        )
+    );
+}
+
+#[test]
+fn a_release_tagged_at_head_is_planned_instead_of_a_new_one() {
+    let repo = fresh_line();
+    repo.git(&["reset", "--quiet", "--hard", "v1.1.0"]);
+    let ci = tempfile::TempDir::new().expect("create temp dir");
+    let output = ci.path().join("output");
+
+    let run = repo.gregor_with_env(&["plan"], &[("GITHUB_OUTPUT", output.as_os_str())]);
+
+    let head = repo.head();
+    assert_eq!(
+        (
+            run.code,
+            run.stderr,
+            std::fs::read_to_string(&output).expect("outputs")
+        ),
+        (
+            0,
+            String::new(),
+            format!("release_planned=true\nversion=1.1.0\ntag=v1.1.0\nsha={head}\n")
+        )
+    );
+    insta::assert_snapshot!(run.stdout.replace(&head, "[head]"));
 }
 
 #[test]

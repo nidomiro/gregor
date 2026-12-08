@@ -53,6 +53,29 @@ pub struct ReleaseBranch {
     pub max_bump: Option<Bump>,
 }
 
+/// What `gregor plan` and `gregor release` act on, see [`Context::next`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NextRelease {
+    /// A release of the channel already exists at `HEAD`; it is finished, not repeated.
+    Tagged(TaggedRelease),
+    Planned(ReleasePlan),
+    Nothing,
+}
+
+/// An existing release tagged at `HEAD`, or at `HEAD`'s release commit: a gregor
+/// release commit for that version whose only parent is `HEAD`. The latter is what a
+/// rerun finds when CI checks out the commit the release was planned for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaggedRelease {
+    pub release: Release,
+    /// Tagged at `HEAD`'s release commit rather than at `HEAD`.
+    pub on_release_commit: bool,
+    /// Highest stable release below it in its history.
+    pub previous_stable: Option<Release>,
+    /// Its §3.2 baseline.
+    pub baseline: Option<Release>,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ContextError {
     #[error(transparent)]
@@ -211,6 +234,27 @@ impl<'a, R: Repo> Context<'a, R> {
         })
     }
 
+    /// What `plan` and `release` act on in the channel named `channel` (§8.2): a release
+    /// of that channel that is already tagged at `HEAD` or at `HEAD`'s release commit
+    /// (see [`TaggedRelease`]) takes precedence, so an interrupted release is finished
+    /// instead of planning another one on the same commit. With `release_as`, only a
+    /// tagged release of that version counts. Otherwise the next release is planned.
+    pub fn next(
+        &self,
+        channel: &str,
+        release_as: Option<semver::Version>,
+    ) -> Result<NextRelease, ContextError> {
+        let channel = self.channel(channel)?;
+        let branch = self.release_branch()?;
+        if let Some(tagged) = self.tagged_release(&channel, release_as.as_ref())? {
+            return Ok(NextRelease::Tagged(tagged));
+        }
+        Ok(match self.plan_channel(channel, release_as, &branch)? {
+            PlanOutcome::Release(plan) => NextRelease::Planned(plan),
+            PlanOutcome::NothingToRelease => NextRelease::Nothing,
+        })
+    }
+
     /// Plans the next release in the channel named `channel` from the current branch
     /// (§3.3).
     pub fn plan(
@@ -218,11 +262,16 @@ impl<'a, R: Repo> Context<'a, R> {
         channel: &str,
         release_as: Option<semver::Version>,
     ) -> Result<PlanOutcome, ContextError> {
-        let channel = self
-            .channels
-            .parse(channel)
+        let channel = self.channel(channel)?;
+        let branch = self.release_branch()?;
+        self.plan_channel(channel, release_as, &branch)
+    }
+
+    fn channel(&self, name: &str) -> Result<Channel, ContextError> {
+        self.channels
+            .parse(name)
             .ok_or_else(|| ContextError::UnknownChannel {
-                name: channel.to_owned(),
+                name: name.to_owned(),
                 known: self
                     .channels
                     .pre_releases()
@@ -230,8 +279,15 @@ impl<'a, R: Repo> Context<'a, R> {
                     .cloned()
                     .chain([Channel::Stable.to_string()])
                     .collect(),
-            })?;
-        let branch = self.release_branch()?;
+            })
+    }
+
+    fn plan_channel(
+        &self,
+        channel: Channel,
+        release_as: Option<semver::Version>,
+        branch: &ReleaseBranch,
+    ) -> Result<PlanOutcome, ContextError> {
         let anchors = planner::anchors(&self.releases, &channel, &self.channels);
         let since_stable = self.commits_since(anchors.stable.as_ref(), &self.head)?;
         let since_baseline = if anchors.baseline == anchors.stable {
@@ -253,6 +309,64 @@ impl<'a, R: Repo> Context<'a, R> {
         })?)
     }
 
+    /// The highest release of `channel` (and of version `release_as`) tagged at `HEAD`,
+    /// else one tagged at `HEAD`'s release commit.
+    fn tagged_release(
+        &self,
+        channel: &Channel,
+        release_as: Option<&semver::Version>,
+    ) -> Result<Option<TaggedRelease>, ContextError> {
+        let mut candidates: Vec<&Release> = self
+            .releases
+            .iter()
+            .filter(|release| {
+                release.version.channel() == *channel
+                    && release_as.is_none_or(|version| release.version.base() == version)
+            })
+            .collect();
+        candidates.sort_by(|a, b| b.version.cmp(&a.version));
+        let mut found = candidates
+            .iter()
+            .find(|release| release.commit == self.head)
+            .map(|release| (*release, false));
+        if found.is_none() {
+            for release in candidates.iter().filter(|release| !release.reachable) {
+                if self.is_release_commit_of_head(release)? {
+                    found = Some((*release, true));
+                    break;
+                }
+            }
+        }
+        let Some((release, on_release_commit)) = found else {
+            return Ok(None);
+        };
+        let stable_rank = self.channels.rank(&Channel::Stable);
+        Ok(Some(TaggedRelease {
+            release: release.clone(),
+            on_release_commit,
+            previous_stable: self.highest_ancestor_below(release, stable_rank)?.cloned(),
+            baseline: self.baseline_of(release)?.cloned(),
+        }))
+    }
+
+    /// Whether `release` is tagged at a gregor release commit for its version whose only
+    /// parent is `HEAD`.
+    fn is_release_commit_of_head(&self, release: &Release) -> Result<bool, ContextError> {
+        if !self.repo.is_ancestor(&self.head, &release.commit)? {
+            return Ok(false);
+        }
+        // With `HEAD` an ancestor, a single commit in `HEAD..commit` has `HEAD` as parent.
+        let commits = self.repo.commits(Some(&self.head), &release.commit)?;
+        Ok(match &commits[..] {
+            [commit] => matches!(
+                parse_commit(commit),
+                ParsedCommit::ReleaseCommit { version, .. }
+                    if version == release.version.to_string()
+            ),
+            _ => false,
+        })
+    }
+
     /// Entry of a planned release, dated `date`.
     pub fn planned_entry(&self, plan: &ReleasePlan, date: Date) -> Entry {
         changelog::build_entry(
@@ -270,9 +384,8 @@ impl<'a, R: Repo> Context<'a, R> {
 
     /// Entries of the released versions reachable from `HEAD`, highest first, collapsed
     /// (§7.3). With `since`, releases contained in that tag's history (the tag itself
-    /// included) are left out, so a hotfix merged after the tag still shows up. Each
-    /// entry covers the commits of its own §3.2 range and is dated by the tagged commit.
-    /// Entries without release notes and section items are left out.
+    /// included) are left out, so a hotfix merged after the tag still shows up. Entries
+    /// without release notes and section items are left out.
     pub fn released_entries(&self, since: Option<&str>) -> Result<Vec<Entry>, ContextError> {
         let excluded = match since {
             None => HashSet::new(),
@@ -283,24 +396,30 @@ impl<'a, R: Repo> Context<'a, R> {
         };
         let mut entries = Vec::new();
         for release in changelog::select(&self.releases, &excluded) {
-            let baseline = self.baseline_of(release)?;
-            let commits = self.commits_since(baseline, &release.commit)?;
-            let entry = changelog::build_entry(
-                &EntryRelease {
-                    version: &release.version,
-                    tag: &release.tag,
-                    date: self.repo.commit_date(&release.commit)?,
-                    previous_tag: baseline.map(|b| b.tag.as_str()),
-                },
-                &changes(&commits),
-                &self.config.changelog.sections,
-                self.github.as_ref(),
-            );
+            let entry = self.released_entry(release)?;
             if !entry.is_empty() {
                 entries.push(entry);
             }
         }
         Ok(entries)
+    }
+
+    /// Entry of an existing release: the commits of its own §3.2 range, dated by the
+    /// tagged commit.
+    pub fn released_entry(&self, release: &Release) -> Result<Entry, ContextError> {
+        let baseline = self.baseline_of(release)?;
+        let commits = self.commits_since(baseline, &release.commit)?;
+        Ok(changelog::build_entry(
+            &EntryRelease {
+                version: &release.version,
+                tag: &release.tag,
+                date: self.repo.commit_date(&release.commit)?,
+                previous_tag: baseline.map(|b| b.tag.as_str()),
+            },
+            &changes(&commits),
+            &self.config.changelog.sections,
+            self.github.as_ref(),
+        ))
     }
 
     /// The reachable release tagged `tag`.
@@ -324,7 +443,16 @@ impl<'a, R: Repo> Context<'a, R> {
     /// Baseline of an existing release (§3.2 applied at its commit): the highest lower
     /// release reachable from its commit whose channel ranks at least as high.
     fn baseline_of(&self, release: &Release) -> Result<Option<&Release>, ContextError> {
-        let rank = self.channels.rank(&release.version.channel());
+        self.highest_ancestor_below(release, self.channels.rank(&release.version.channel()))
+    }
+
+    /// The highest release below `release`, reachable from `HEAD` and from its commit,
+    /// whose channel ranks at least `rank`.
+    fn highest_ancestor_below(
+        &self,
+        release: &Release,
+        rank: Option<usize>,
+    ) -> Result<Option<&Release>, ContextError> {
         let mut candidates: Vec<&Release> = self
             .releases
             .iter()

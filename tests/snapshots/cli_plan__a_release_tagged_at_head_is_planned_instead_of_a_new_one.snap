@@ -1,0 +1,22 @@
+---
+source: tests/cli_plan.rs
+expression: "run.stdout.replace(&head, \"[head]\")"
+---
+Version:         1.1.0
+Tag:             v1.1.0
+Channel:         stable
+Previous stable: 1.0.0 (v1.0.0)
+Baseline:        1.0.0 (v1.0.0)
+Commit:          [head]
+Tagged:          [head] (the tag exists already; `gregor release` publishes its GitHub Release if missing)
+
+File changes:
+  none
+
+Release entry:
+
+## [1.1.0](https://github.com/acme/widget/compare/v1.0.0...v1.1.0) (2024-01-14)
+
+### Features
+
+* batch loading ([12adc13](https://github.com/acme/widget/commit/12adc136545ae4bcf40c5cdcd1e35cd92e6d88ae))
