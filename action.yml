@@ -49,7 +49,7 @@ inputs:
       gregor version to install (`1.2.3`, a prefix like `1.2`, or `latest`). Defaults to
       the version this action was released with.
     required: false
-    default: "0.1.0" # gregor:version
+    default: "0.1.1-alpha.1" # gregor:version
   token:
     description: >-
       GitHub API token, passed to gregor as `GITHUB_TOKEN`. `release` creates the GitHub
