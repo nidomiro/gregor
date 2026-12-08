@@ -122,6 +122,9 @@ File: `gregor.toml` at the repo root (path overridable with `--config`). Sketch:
 tag-template         = "v{version}"
 initial-version      = "0.1.0"
 pre-release-channels = ["alpha", "beta", "rc"]    # ascending rank
+# Channels whose GitHub Releases are pre-releases (§8.3); default: all of
+# pre-release-channels. Only those names; `[]` marks none. Versioning is unaffected.
+# github-prerelease-channels = ["alpha", "beta"]
 breaking-below-1     = "minor"                    # major | minor
 
 # gregor refuses to release from branches not matching any pattern; the first
@@ -403,9 +406,14 @@ planned commit as its parent (§8.2, resume).
 
 - Title and tag `v<version>`, body = the rendered release entry (§7.1), exactly as
   `gregor plan` previews it (including its `##` heading with compare link and date).
-- `prerelease = channel != stable`.
-- `make_latest = true` only if the version is the highest stable version in the whole
-  repo. A hotfix `1.0.1` released after `1.1.0` therefore does not become "Latest".
+- `prerelease` = the channel is in `release.github-prerelease-channels` (default: every
+  pre-release channel; stable never). The same value is the `prerelease` CI output
+  (§8.4) and JSON field.
+- `make_latest = true` only if the release is not a pre-release and its version is the
+  highest of all releases in the whole repo that are not pre-releases (stable releases
+  always count). A hotfix `1.0.1` released after `1.1.0` therefore does not become
+  "Latest"; with `github-prerelease-channels = ["alpha", "beta"]` a `1.1.0-rc.1` after
+  `1.0.0` does.
 
 ### 8.4 CI signal
 
@@ -547,6 +555,8 @@ Decisions:
   branch trigger.
 - **Major tag**: `v<major>` (e.g. `v0`) points to the newest stable release of that
   major, so `@v0` follows it. Pre-releases and hotfixes of an older line never move it.
+  The workflow only moves it to plain `x.y.z` versions, also when
+  `github-prerelease-channels` makes a channel's releases non-pre-releases.
   gregor ignores such floating tags (`v<major>`, `v<major>.<minor>`) silently instead
   of warning about them as invalid versions.
 

@@ -253,9 +253,11 @@ GitHub Actions), default `https://api.github.com`. gregor commits and tags with 
 configured identity (`user.name`, `user.email`) and pushes with git's configured
 credentials.
 
-The GitHub Release is named after the tag, carries the release entry as body, is a
-pre-release for pre-release channels, and becomes "Latest" only when its version is the
-highest stable version in the repository (a hotfix `1.0.1` after `1.1.0` does not).
+The GitHub Release is named after the tag, carries the release entry as body, and is a
+pre-release for the channels in `release.github-prerelease-channels` (default: every
+pre-release channel). It becomes "Latest" only when it is not a pre-release and its
+version is the highest of all releases in the repository that are not pre-releases (a
+hotfix `1.0.1` after `1.1.0` does not).
 
 **When things go wrong:**
 
@@ -298,7 +300,7 @@ any other CI.
 | `version`         | if planned | if there is a release | e.g. `1.1.0-rc.1` |
 | `tag`             | if planned | if there is a release | e.g. `v1.1.0-rc.1` |
 | `channel`         | –      | always    | e.g. `rc`, `stable` |
-| `prerelease`      | –      | if there is a release | `true` / `false` |
+| `prerelease`      | –      | if there is a release | `true` / `false`: whether the GitHub Release is a pre-release (`release.github-prerelease-channels`) |
 | `sha`             | if planned (the commit `release` must find at `HEAD`) | if there is a release (the tagged commit) | full hash |
 
 ## Configuration
@@ -311,6 +313,7 @@ defaults:
 tag-template         = "v{version}"                # must contain {version} once
 initial-version      = "0.1.0"                     # first release when none exists
 pre-release-channels = ["alpha", "beta", "rc"]     # lowest rank first, ASCII order
+# github-prerelease-channels = ["alpha", "beta"]   # GitHub pre-releases; default: all channels
 breaking-below-1     = "minor"                     # bump for breaking changes < 1.0.0
 
 [[release.branches]]                               # first match applies

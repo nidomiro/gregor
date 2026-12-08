@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 use crate::commits::RELEASE_NOTE_TYPE;
 use crate::release::TagTemplate;
-use crate::version::{Bump, Channels, STABLE};
+use crate::version::{Bump, Channel, Channels, ReleaseVersion, STABLE};
 
 pub const DEFAULT_PATH: &str = "gregor.toml";
 
@@ -41,6 +41,9 @@ pub struct ReleaseConfig {
     pub initial_version: semver::Version,
     /// Pre-release channels, lowest rank first.
     pub pre_release_channels: Vec<String>,
+    /// Channels whose GitHub Releases are marked as pre-release; all of
+    /// `pre_release_channels` when unset. Stable never is.
+    pub github_prerelease_channels: Option<Vec<String>>,
     /// Bump for breaking changes while the version is below `1.0.0`.
     pub breaking_below_1: Bump,
     /// Branches gregor may release from. The first matching pattern applies.
@@ -53,6 +56,7 @@ impl Default for ReleaseConfig {
             tag_template: "v{version}".into(),
             initial_version: semver::Version::new(0, 1, 0),
             pre_release_channels: vec!["alpha".into(), "beta".into(), "rc".into()],
+            github_prerelease_channels: None,
             breaking_below_1: Bump::Minor,
             branches: vec![BranchConfig {
                 pattern: "main".into(),
@@ -281,6 +285,11 @@ pub enum ConfigProblem {
          `{lower}` sorts before `{higher}` but is listed after it"
     )]
     ChannelOrder { lower: String, higher: String },
+    #[error(
+        "release.github-prerelease-channels: `{0}` is not one of release.pre-release-channels \
+         (stable is never a GitHub pre-release)"
+    )]
+    UnknownGithubPrereleaseChannel(String),
     #[error("release.breaking-below-1 must be `major` or `minor`, got `{0}`")]
     BreakingBelow1(Bump),
     #[error("release.branches must contain at least one pattern")]
@@ -384,6 +393,21 @@ impl Config {
         TagTemplate::new(&self.release.tag_template).expect("validated by Config::parse")
     }
 
+    /// Whether the GitHub Release of `version` is marked as pre-release, which is also
+    /// the `prerelease` CI output: a version of a channel in
+    /// `release.github-prerelease-channels` (by default every pre-release channel).
+    /// Version precedence is unaffected.
+    pub fn is_github_prerelease(&self, version: &ReleaseVersion) -> bool {
+        match version.channel() {
+            Channel::Stable => false,
+            Channel::Pre(name) => self
+                .release
+                .github_prerelease_channels
+                .as_ref()
+                .is_none_or(|channels| channels.contains(&name)),
+        }
+    }
+
     fn problems(&self) -> Vec<ConfigProblem> {
         let mut problems = Vec::new();
         self.release_problems(&mut problems);
@@ -427,6 +451,13 @@ impl Config {
                     lower: pair[1].clone(),
                     higher: pair[0].clone(),
                 });
+            }
+        }
+        for channel in release.github_prerelease_channels.iter().flatten() {
+            if !release.pre_release_channels.contains(channel) {
+                problems.push(ConfigProblem::UnknownGithubPrereleaseChannel(
+                    channel.clone(),
+                ));
             }
         }
 
@@ -564,6 +595,7 @@ mod tests {
             tag-template = "release-{version}"
             initial-version = "1.0.0"
             pre-release-channels = ["beta", "rc"]
+            github-prerelease-channels = ["beta"]
             breaking-below-1 = "major"
 
             [[release.branches]]
@@ -604,6 +636,7 @@ mod tests {
                     tag_template: "release-{version}".into(),
                     initial_version: semver::Version::new(1, 0, 0),
                     pre_release_channels: vec!["beta".into(), "rc".into()],
+                    github_prerelease_channels: Some(vec!["beta".into()]),
                     breaking_below_1: Bump::Major,
                     branches: vec![
                         BranchConfig {
@@ -830,6 +863,54 @@ mod tests {
                 Err(other) => panic!("unexpected error {other}"),
             });
         assert_eq!(results, cases.map(|(_, expected)| expected));
+    }
+
+    #[test]
+    fn github_prerelease_channels_must_be_pre_release_channels() {
+        assert_eq!(
+            problems(
+                r#"
+                [release]
+                pre-release-channels = ["beta", "rc"]
+                github-prerelease-channels = ["alpha", "beta", "stable"]
+                "#
+            ),
+            vec![
+                ConfigProblem::UnknownGithubPrereleaseChannel("alpha".into()),
+                ConfigProblem::UnknownGithubPrereleaseChannel("stable".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn github_prerelease_channels_select_the_releases_marked_as_pre_release() {
+        let configs = [
+            "",
+            "[release]\ngithub-prerelease-channels = [\"alpha\", \"beta\"]\n",
+            "[release]\ngithub-prerelease-channels = []\n",
+        ];
+        let versions = ["1.0.0", "1.1.0-alpha.1", "1.1.0-beta.1", "1.1.0-rc.1"];
+
+        let results = configs.map(|source| {
+            let config = parse(source).unwrap();
+            versions.map(|version| {
+                let version = ReleaseVersion::parse(
+                    &semver::Version::parse(version).unwrap(),
+                    &config.channels(),
+                )
+                .unwrap();
+                config.is_github_prerelease(&version)
+            })
+        });
+
+        assert_eq!(
+            results,
+            [
+                [false, true, true, true],
+                [false, true, true, false],
+                [false, false, false, false],
+            ]
+        );
     }
 
     #[test]

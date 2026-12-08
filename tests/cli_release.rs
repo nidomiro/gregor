@@ -440,6 +440,76 @@ async fn a_hotfix_below_a_higher_stable_release_does_not_become_latest() {
 }
 
 #[tokio::test]
+async fn github_prerelease_channels_choose_the_releases_marked_as_pre_release() {
+    let fixture = Fixture::new(
+        r#"[release]
+pre-release-channels = ["alpha", "beta", "rc"]
+github-prerelease-channels = ["alpha", "beta"]
+
+[[release.branches]]
+pattern = "main"
+
+[[release.branches]]
+pattern = "hotfix/*"
+max-bump = "patch"
+"#,
+    )
+    .await;
+    fixture.repo.commit("feat: batch loading");
+    fixture.push();
+    let minor = fixture.repo.head();
+    let mut runs = vec![
+        fixture.release(&["--channel", "beta"]),
+        fixture.release(&["--channel", "rc"]),
+        fixture.release(&["--channel", "stable"]),
+    ];
+    fixture
+        .repo
+        .git(&["switch", "--quiet", "--create", "hotfix/1.0", "v1.0.0"]);
+    fixture.repo.commit("fix: keep the key order");
+    fixture
+        .repo
+        .git(&["push", "--quiet", "origin", "hotfix/1.0"]);
+    let hotfix = fixture.repo.head();
+    runs.push(fixture.release(&["--channel", "rc"]));
+
+    let created = fixture.created_releases().await;
+    let flags: Vec<(i32, &Value, &Value, &Value)> = runs
+        .iter()
+        .zip(&created)
+        .map(|(run, release)| {
+            (
+                run.code,
+                &release["tag_name"],
+                &release["prerelease"],
+                &release["make_latest"],
+            )
+        })
+        .collect();
+    assert_eq!(
+        (flags, fixture.outputs()),
+        (
+            vec![
+                (0, &json!("v1.1.0-beta.1"), &json!(true), &json!("false")),
+                (0, &json!("v1.1.0-rc.1"), &json!(false), &json!("true")),
+                (0, &json!("v1.1.0"), &json!(false), &json!("true")),
+                (0, &json!("v1.0.1-rc.1"), &json!(false), &json!("false")),
+            ],
+            Some(format!(
+                "release_created=true\nversion=1.1.0-beta.1\ntag=v1.1.0-beta.1\nchannel=beta\n\
+                 prerelease=true\nsha={minor}\n\
+                 release_created=true\nversion=1.1.0-rc.1\ntag=v1.1.0-rc.1\nchannel=rc\n\
+                 prerelease=false\nsha={minor}\n\
+                 release_created=true\nversion=1.1.0\ntag=v1.1.0\nchannel=stable\n\
+                 prerelease=false\nsha={minor}\n\
+                 release_created=true\nversion=1.0.1-rc.1\ntag=v1.0.1-rc.1\nchannel=rc\n\
+                 prerelease=false\nsha={hotfix}\n"
+            )),
+        )
+    );
+}
+
+#[tokio::test]
 async fn a_rejected_push_fails_and_undoes_the_local_release() {
     let fixture = Fixture::new(CONFIG).await;
     fixture.repo.commit("feat: batch loading");

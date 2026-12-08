@@ -201,7 +201,7 @@ pub async fn release<R: Repo, F: Forge>(
         }
         NextRelease::Tagged(tagged) => {
             expect_version(options, &tagged.release.version)?;
-            resume(context, repo, forge, options, &tagged, warnings).await
+            resume(context, repo, config, forge, options, &tagged, warnings).await
         }
     }
 }
@@ -218,12 +218,13 @@ pub fn file_changes(
 }
 
 /// Whether a release of `version` becomes GitHub's "latest" release (§8.3): only a
-/// stable version that is not below any stable release in `releases`.
-pub fn make_latest(releases: &[Release], version: &ReleaseVersion) -> bool {
-    version.is_stable()
+/// version not marked as pre-release ([`Config::is_github_prerelease`]) that is not
+/// below any release in `releases` that is not marked as pre-release either.
+pub fn make_latest(config: &Config, releases: &[Release], version: &ReleaseVersion) -> bool {
+    !config.is_github_prerelease(version)
         && releases
             .iter()
-            .filter(|release| release.version.is_stable())
+            .filter(|release| !config.is_github_prerelease(&release.version))
             .all(|release| release.version <= *version)
 }
 
@@ -283,8 +284,8 @@ async fn release_new<R: Repo, F: Forge>(
     let changes = file_changes(root, config, &plan.version)?;
     let entry = context.planned_entry(plan, options.date);
     let body = render_body(&entry);
-    let prerelease = !plan.version.is_stable();
-    let latest = make_latest(context.releases(), &plan.version);
+    let prerelease = config.is_github_prerelease(&plan.version);
+    let latest = make_latest(config, context.releases(), &plan.version);
     let message = format!(
         "chore(release): {}\n\n{RELEASE_TRAILER}: {}",
         plan.tag, plan.version
@@ -395,6 +396,7 @@ async fn release_new<R: Repo, F: Forge>(
 async fn resume<R: Repo, F: Forge>(
     context: &Context<'_, R>,
     repo: &R,
+    config: &Config,
     forge: &F,
     options: &ReleaseOptions<'_>,
     tagged: &TaggedRelease,
@@ -436,8 +438,8 @@ async fn resume<R: Repo, F: Forge>(
             }
         },
     }
-    let prerelease = !release.version.is_stable();
-    let latest = make_latest(context.releases(), &release.version);
+    let prerelease = config.is_github_prerelease(&release.version);
+    let latest = make_latest(config, context.releases(), &release.version);
     let entry = context.released_entry(release)?;
     let body = render_body(&entry);
     let existing = match push_with_branch {
@@ -702,6 +704,13 @@ mod tests {
         }
     }
 
+    fn config(github_prerelease_channels: Option<Vec<String>>) -> Config {
+        let mut config = Config::default();
+        config.release.pre_release_channels = vec!["beta".into(), "rc".into()];
+        config.release.github_prerelease_channels = github_prerelease_channels;
+        config
+    }
+
     #[test]
     fn only_the_highest_stable_version_becomes_latest() {
         let releases = [
@@ -712,9 +721,30 @@ mod tests {
         ];
 
         let latest = ["v1.0.1", "v1.1.0", "v1.1.1", "v1.2.0-rc.1", "v1.2.0"]
-            .map(|tag| make_latest(&releases, &release(tag).version));
+            .map(|tag| make_latest(&config(None), &releases, &release(tag).version));
 
         assert_eq!(latest, [false, true, true, false, true]);
+    }
+
+    #[test]
+    fn the_highest_version_not_marked_as_pre_release_becomes_latest() {
+        let config = config(Some(vec!["beta".into()]));
+        let releases = [
+            release("v1.0.0"),
+            release("v1.1.0-rc.1"),
+            release("v1.2.0-beta.1"),
+        ];
+
+        let latest = [
+            "v1.0.1",
+            "v1.1.0-rc.2",
+            "v1.0.1-rc.1",
+            "v1.2.0-beta.2",
+            "v1.1.0",
+        ]
+        .map(|tag| make_latest(&config, &releases, &release(tag).version));
+
+        assert_eq!(latest, [false, true, false, false, true]);
     }
 
     fn git_error(message: &str) -> GitError {

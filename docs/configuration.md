@@ -42,6 +42,7 @@ three default types.
 | `tag-template`         | `"v{version}"`             | Tag name of a release. Must contain `{version}` exactly once. Only tags matching it count as releases. |
 | `initial-version`      | `"0.1.0"`                  | Version of the first release when no stable release is reachable yet. Plain `major.minor.patch`. |
 | `pre-release-channels` | `["alpha", "beta", "rc"]`  | Pre-release channels, lowest rank first. `stable` is implicit and always ranks highest. |
+| `github-prerelease-channels` | all `pre-release-channels` | Channels whose GitHub Releases are marked as pre-release, see [GitHub pre-releases](#github-pre-releases). |
 | `breaking-below-1`     | `"minor"`                  | Bump for breaking changes while the version is below `1.0.0`: `"minor"` or `"major"`. |
 | `branches`             | one entry, `main`          | Branches gregor releases from, see below. |
 
@@ -59,6 +60,31 @@ sort before lowercase ones.
 Releases in a channel are numbered: `1.1.0-rc.1`, `1.1.0-rc.2`, … Within one version
 line, channels only move up (`beta` → `rc` → stable). A lower channel can only start a
 new version line.
+
+### GitHub pre-releases
+
+`github-prerelease-channels` decides which releases gregor presents as pre-releases on
+GitHub: the GitHub Release's pre-release flag, the `prerelease` CI output, and the
+`prerelease` field in `--output json`. Unset, every pre-release channel counts; stable
+never does. Each entry must be one of `pre-release-channels` (`stable` is rejected); an
+empty list marks no channel.
+
+```toml
+[release]
+pre-release-channels       = ["alpha", "beta", "rc"]
+github-prerelease-channels = ["alpha", "beta"]   # rc builds are announced as normal releases
+```
+
+A release becomes GitHub's "Latest" only when it is not marked as pre-release and its
+version is the highest among all releases in the repository that are not marked as
+pre-release (stable releases always count). With the example above, `1.1.0-rc.1` becomes
+"Latest" after `1.0.0`, but `1.0.1-rc.1` on a hotfix branch does not once `1.1.0` exists.
+
+Versioning is unaffected: channel ranks, version precedence, and the changelog collapse
+of `X.Y.Z-*` into a stable `X.Y.Z` stay the same. Workflows reacting to
+`prerelease == 'false'` see these releases too; gregor's own
+[`release.yml`](../.github/workflows/release.yml) still only moves the `v<major>` tag to
+plain `x.y.z` stable versions.
 
 ### Branches
 

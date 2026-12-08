@@ -25,6 +25,10 @@ pub struct EntryRelease<'a> {
     pub date: Date,
     /// Tag of the release the entry's commit range starts at (its §3.2 baseline).
     pub previous_tag: Option<&'a str>,
+    /// Whether the release is marked as pre-release ([`Config::is_github_prerelease`]).
+    ///
+    /// [`Config::is_github_prerelease`]: crate::config::Config::is_github_prerelease
+    pub prerelease: bool,
 }
 
 /// One release in the changelog: release notes, then the configured sections.
@@ -126,7 +130,7 @@ pub fn build_entry(
         version: release.version.to_string(),
         tag: release.tag.to_owned(),
         date: release.date,
-        prerelease: !release.version.is_stable(),
+        prerelease: release.prerelease,
         compare_url: web_url
             .as_deref()
             .zip(release.previous_tag)
@@ -353,6 +357,7 @@ mod tests {
             tag: "v1.1.0",
             date: jiff::civil::date(2024, 5, 1),
             previous_tag: Some("v1.0.0"),
+            prerelease: false,
         };
         let changes = [
             change("c3c3c3c3c3", "fix", "handle empty input"),
@@ -412,6 +417,7 @@ mod tests {
             tag: "v2.0.0-rc.1",
             date: jiff::civil::date(2024, 5, 1),
             previous_tag: None,
+            prerelease: true,
         };
         let changes = [
             Change {
@@ -453,6 +459,7 @@ mod tests {
             tag: "v2.0.0",
             date: jiff::civil::date(2024, 5, 1),
             previous_tag: None,
+            prerelease: false,
         };
         let changes = [Change {
             breaking: true,
@@ -481,6 +488,7 @@ mod tests {
             tag: "v1.1.0",
             date: jiff::civil::date(2024, 5, 1),
             previous_tag: Some("v1.0.0"),
+            prerelease: false,
         };
         let changes = [
             change("a3a3a3a3a3", "release-note", "Second note"),
@@ -525,6 +533,7 @@ mod tests {
             tag: "v1.1.0",
             date: jiff::civil::date(2024, 5, 1),
             previous_tag: Some("v1.0.0"),
+            prerelease: false,
         };
         let changes = [
             Change {
@@ -563,6 +572,7 @@ mod tests {
             tag: "v1.1.0",
             date: jiff::civil::date(2024, 5, 1),
             previous_tag: None,
+            prerelease: false,
         };
         let changes = [Change {
             pull_request: Some(3),
@@ -596,6 +606,7 @@ mod tests {
             tag: "v1.0.1",
             date: jiff::civil::date(2024, 5, 1),
             previous_tag: Some("v1.0.0"),
+            prerelease: false,
         };
         let changes = [Change {
             pull_request: Some(7),
@@ -623,6 +634,7 @@ mod tests {
             tag: "v1.1.0",
             date: jiff::civil::date(2024, 5, 1),
             previous_tag: None,
+            prerelease: false,
         };
         let changes = [change("0123456789", "docs", "fix typo")];
 
@@ -647,6 +659,7 @@ mod tests {
             tag: "v1.1.0-beta.2",
             date: jiff::civil::date(2024, 5, 1),
             previous_tag: Some("v1.1.0-beta.1"),
+            prerelease: true,
         };
         let changes = [
             Change {
@@ -800,6 +813,7 @@ mod tests {
             tag: "v1.1.0",
             date: jiff::civil::date(2024, 5, 1),
             previous_tag: None,
+            prerelease: false,
         };
         let changes = [
             Change {
