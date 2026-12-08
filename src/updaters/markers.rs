@@ -14,6 +14,7 @@ const BLOCK_END: &str = "gregor:end";
 /// pre-release. `major.minor` alone matches so that `{major}.{minor}` formats can be
 /// found again on the next release. The pre-release must end in a number so that
 /// suffixes such as `-x86_64` or `-linux-gnu.tar.gz` in file names are not taken for one.
+/// [`is_standalone`] rejects matches that are only part of a longer dotted number.
 static VERSION_LIKE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z-]+\.\d+)?").expect("valid regex")
 });
@@ -33,6 +34,13 @@ impl FileUpdater for MarkersUpdater {
             let number = index + 1;
             let starts = line.contains(BLOCK_START);
             let ends = line.contains(BLOCK_END);
+            if starts && ends {
+                return Err(UpdateError::Parse {
+                    message: format!(
+                        "`{BLOCK_START}` and `{BLOCK_END}` on line {number} must be on separate lines"
+                    ),
+                });
+            }
             if starts {
                 if let Some(open) = open_block {
                     return Err(UpdateError::Parse {
@@ -80,14 +88,35 @@ impl FileUpdater for MarkersUpdater {
 fn replace_versions(line: &str, version: &str, out: &mut String) -> usize {
     let mut last = 0;
     let mut count = 0;
-    for token in VERSION_LIKE.find_iter(line) {
-        out.push_str(&line[last..token.start()]);
-        out.push_str(version);
-        last = token.end();
-        count += 1;
+    let mut search_from = 0;
+    while let Some(token) = VERSION_LIKE.find_at(line, search_from) {
+        if is_standalone(line, token.range()) {
+            out.push_str(&line[last..token.start()]);
+            out.push_str(version);
+            last = token.end();
+            count += 1;
+            search_from = token.end();
+        } else {
+            // Matches inside the rejected number start after a digit or dot and are
+            // rejected as well.
+            search_from = token.start() + 1;
+        }
     }
     out.push_str(&line[last..]);
     count
+}
+
+/// Whether `span` of `line` is a whole version rather than part of a longer number such
+/// as `1.0.0.1` or `1.0.0+build.5`: not preceded by a digit or `.`, and not followed by a
+/// digit, `.<digit>`, or `+`.
+fn is_standalone(line: &str, span: std::ops::Range<usize>) -> bool {
+    let before = line[..span.start].chars().next_back();
+    let after = &line[span.end..];
+    let continues = after.starts_with(|c: char| c.is_ascii_digit() || c == '+')
+        || after
+            .strip_prefix('.')
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+    !matches!(before, Some('0'..='9' | '.')) && !continues
 }
 
 #[cfg(test)]
@@ -162,34 +191,97 @@ gregor = \"1.5\"
     }
 
     #[test]
-    fn reports_missing_and_unbalanced_markers() {
-        let results = [
-            "Version 1.0.0, no markers.\n",
-            "<!-- gregor:start -->\nno version here\n<!-- gregor:end -->\n",
-            "<!-- gregor:start -->\n1.0.0\n",
-            "1.0.0\n<!-- gregor:end -->\n",
-            "<!-- gregor:start -->\n<!-- gregor:start -->\n1.0.0\n<!-- gregor:end -->\n",
-        ]
-        .map(|content| MarkersUpdater.update(content, "2.0.0"));
+    fn replaces_only_whole_versions() {
+        let cases = [
+            (
+                "1.4.2 (build 1.0.0.1) <!-- gregor:version -->\n",
+                "2.0.0 (build 1.0.0.1) <!-- gregor:version -->\n",
+            ),
+            (
+                "1.4.2+build.5 or 1.4.2 <!-- gregor:version -->\n",
+                "1.4.2+build.5 or 2.0.0 <!-- gregor:version -->\n",
+            ),
+            (
+                "10.1.4.2 or 1.4.2 <!-- gregor:version -->\n",
+                "10.1.4.2 or 2.0.0 <!-- gregor:version -->\n",
+            ),
+            (
+                "1.4.2-rc.1.5 or 1.4.2-rc.1 <!-- gregor:version -->\n",
+                "1.4.2-rc.1.5 or 2.0.0 <!-- gregor:version -->\n",
+            ),
+            (
+                "demo-1.4.2-x86_64.tar.gz, v1.4 <!-- gregor:version -->\n",
+                "demo-2.0.0-x86_64.tar.gz, v2.0.0 <!-- gregor:version -->\n",
+            ),
+        ];
+        let results = cases.map(|(content, _)| MarkersUpdater.update(content, "2.0.0"));
+        assert_eq!(results, cases.map(|(_, expected)| Ok(expected.to_owned())));
+    }
+
+    #[test]
+    fn reports_a_file_without_markers() {
         assert_eq!(
-            results,
-            [
-                Err(UpdateError::NotFound {
-                    locator: "`gregor:version` or `gregor:start` marker".into()
-                }),
-                Err(UpdateError::NotFound {
-                    locator: "version at gregor markers".into()
-                }),
-                Err(UpdateError::Parse {
-                    message: "`gregor:start` on line 1 has no `gregor:end`".into()
-                }),
-                Err(UpdateError::Parse {
-                    message: "`gregor:end` on line 2 without `gregor:start`".into()
-                }),
-                Err(UpdateError::Parse {
-                    message: "`gregor:start` on line 2 inside the block opened on line 1".into()
-                }),
-            ]
+            MarkersUpdater.update("Version 1.0.0, no markers.\n", "2.0.0"),
+            Err(UpdateError::NotFound {
+                locator: "`gregor:version` or `gregor:start` marker".into()
+            })
+        );
+    }
+
+    #[test]
+    fn reports_markers_without_a_version() {
+        assert_eq!(
+            MarkersUpdater.update(
+                "<!-- gregor:start -->\nno version here\n<!-- gregor:end -->\n",
+                "2.0.0"
+            ),
+            Err(UpdateError::NotFound {
+                locator: "version at gregor markers".into()
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_an_unclosed_block() {
+        assert_eq!(
+            MarkersUpdater.update("<!-- gregor:start -->\n1.0.0\n", "2.0.0"),
+            Err(UpdateError::Parse {
+                message: "`gregor:start` on line 1 has no `gregor:end`".into()
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_an_end_without_start() {
+        assert_eq!(
+            MarkersUpdater.update("1.0.0\n<!-- gregor:end -->\n", "2.0.0"),
+            Err(UpdateError::Parse {
+                message: "`gregor:end` on line 2 without `gregor:start`".into()
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_nested_blocks() {
+        assert_eq!(
+            MarkersUpdater.update(
+                "<!-- gregor:start -->\n<!-- gregor:start -->\n1.0.0\n<!-- gregor:end -->\n",
+                "2.0.0"
+            ),
+            Err(UpdateError::Parse {
+                message: "`gregor:start` on line 2 inside the block opened on line 1".into()
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_start_and_end_on_one_line() {
+        assert_eq!(
+            MarkersUpdater.update("<!-- gregor:start --> 1.0.0 <!-- gregor:end -->\n", "2.0.0"),
+            Err(UpdateError::Parse {
+                message: "`gregor:start` and `gregor:end` on line 1 must be on separate lines"
+                    .into()
+            })
         );
     }
 }

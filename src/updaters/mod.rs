@@ -12,7 +12,7 @@ mod xml_path;
 
 use std::io;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::config::{FileConfig, Locator};
 use crate::version::ReleaseVersion;
@@ -98,9 +98,10 @@ pub enum FileUpdateError {
 }
 
 /// Applies every file config that [`applies`] to `version`, in order. Configs for the
-/// same path work on the content left by the previous one, so each path yields at most
-/// one [`FileChange`]. A locator that matches nothing is skipped when the config has
-/// `required = false`. Files whose content does not change are omitted.
+/// same path (after dropping `.` components, so `./a` and `a` are one file) work on the
+/// content left by the previous one, so each path yields at most one [`FileChange`],
+/// which carries the normalized path. A locator that matches nothing is skipped when
+/// the config has `required = false`. Files whose content does not change are omitted.
 pub fn plan_file_updates(
     files: &[FileConfig],
     version: &ReleaseVersion,
@@ -108,15 +109,20 @@ pub fn plan_file_updates(
 ) -> Result<Vec<FileChange>, FileUpdateError> {
     let mut changes: Vec<FileChange> = Vec::new();
     for file in files.iter().filter(|file| applies(file, version)) {
-        let index = match changes.iter().position(|change| change.path == file.path) {
+        let path: PathBuf = file
+            .path
+            .components()
+            .filter(|component| *component != Component::CurDir)
+            .collect();
+        let index = match changes.iter().position(|change| change.path == path) {
             Some(index) => index,
             None => {
-                let content = read(&file.path).map_err(|source| FileUpdateError::Read {
+                let content = read(&path).map_err(|source| FileUpdateError::Read {
                     path: file.path.clone(),
                     source,
                 })?;
                 changes.push(FileChange {
-                    path: file.path.clone(),
+                    path,
                     before: content.clone(),
                     after: content,
                 });
@@ -200,22 +206,16 @@ mod tests {
 
     #[test]
     fn renders_every_placeholder() {
-        let format = "{version}|{major}|{minor}|{patch}|{pre}|{channel}";
-        assert_eq!(
-            [
-                render_format(format, &ReleaseVersion::pre(&semver("1.2.3"), "rc", 4)),
-                render_format(format, &ReleaseVersion::stable(&semver("1.2.3"))),
-                render_format(
-                    "v{major}.{minor}",
-                    &ReleaseVersion::stable(&semver("1.2.3"))
-                ),
-            ],
-            [
-                "1.2.3-rc.4|1|2|3|rc.4|rc".to_owned(),
-                "1.2.3|1|2|3||stable".to_owned(),
-                "v1.2".to_owned(),
-            ]
-        );
+        let rc = ReleaseVersion::pre(&semver("1.2.3"), "rc", 4);
+        let stable = ReleaseVersion::stable(&semver("1.2.3"));
+        let all = "{version}|{major}|{minor}|{patch}|{pre}|{channel}";
+        let cases = [
+            (all, &rc, "1.2.3-rc.4|1|2|3|rc.4|rc"),
+            (all, &stable, "1.2.3|1|2|3||stable"),
+            ("v{major}.{minor}", &stable, "v1.2"),
+        ];
+        let results = cases.map(|(format, version, _)| render_format(format, version));
+        assert_eq!(results, cases.map(|(_, _, expected)| expected.to_owned()));
     }
 
     #[test]
@@ -227,19 +227,18 @@ mod tests {
         };
         let rc = ReleaseVersion::pre(&semver("1.0.0"), "rc", 1);
         let stable = ReleaseVersion::stable(&semver("1.0.0"));
-        assert_eq!(
-            [
-                applies(&all, &rc),
-                applies(&all, &stable),
-                applies(&stable_only, &rc),
-                applies(&stable_only, &stable),
-            ],
-            [true, true, false, true]
-        );
+        let cases = [
+            (&all, &rc, true),
+            (&all, &stable, true),
+            (&stable_only, &rc, false),
+            (&stable_only, &stable, true),
+        ];
+        let results = cases.map(|(file, version, _)| applies(file, version));
+        assert_eq!(results, cases.map(|(_, _, expected)| expected));
     }
 
     #[test]
-    fn plans_changes_for_all_applicable_files() {
+    fn plans_one_change_per_updated_file() {
         let files = [
             file(
                 "gradle.properties",
@@ -253,31 +252,10 @@ mod tests {
                     pointer: "/version".into(),
                 },
             ),
-            FileConfig {
-                channels: Some(vec!["stable".into()]),
-                ..file("README.md", Locator::Markers)
-            },
-            FileConfig {
-                required: false,
-                ..file(
-                    "Cargo.toml",
-                    Locator::Toml {
-                        key: "package.version".into(),
-                    },
-                )
-            },
-            file(
-                "unchanged.properties",
-                Locator::Properties {
-                    key: "version".into(),
-                },
-            ),
         ];
         let read = read_from(&[
             ("gradle.properties", "# demo\nversion=1.0.0\n"),
             ("package.json", "{\n  \"version\": \"1.0.0\"\n}\n"),
-            ("Cargo.toml", "[workspace]\nmembers = [\"a\"]\n"),
-            ("unchanged.properties", "version=1.1.0-rc.1\n"),
         ]);
         assert_eq!(
             plan_file_updates(
@@ -298,6 +276,65 @@ mod tests {
                     after: "{\n  \"version\": \"1.1.0-rc.1\"\n}\n".into(),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn skips_files_restricted_to_other_channels() {
+        let files = [FileConfig {
+            channels: Some(vec!["stable".into()]),
+            ..file("README.md", Locator::Markers)
+        }];
+        // Reading README.md would fail: a skipped file is not even read.
+        assert_eq!(
+            plan_file_updates(
+                &files,
+                &ReleaseVersion::pre(&semver("1.1.0"), "rc", 1),
+                read_from(&[])
+            )
+            .unwrap(),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn skips_optional_files_whose_locator_matches_nothing() {
+        let files = [FileConfig {
+            required: false,
+            ..file(
+                "Cargo.toml",
+                Locator::Toml {
+                    key: "package.version".into(),
+                },
+            )
+        }];
+        assert_eq!(
+            plan_file_updates(
+                &files,
+                &ReleaseVersion::stable(&semver("1.1.0")),
+                read_from(&[("Cargo.toml", "[workspace]\nmembers = [\"a\"]\n")])
+            )
+            .unwrap(),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn omits_files_that_already_have_the_version() {
+        let files = [file(
+            "gradle.properties",
+            Locator::Properties {
+                key: "version".into(),
+            },
+        )];
+        assert_eq!(
+            plan_file_updates(
+                &files,
+                &ReleaseVersion::stable(&semver("1.1.0")),
+                read_from(&[("gradle.properties", "version=1.1.0\n")])
+            )
+            .unwrap(),
+            vec![]
         );
     }
 
@@ -337,27 +374,81 @@ mod tests {
     }
 
     #[test]
-    fn fails_on_required_locators_and_unreadable_files() {
-        let stable = ReleaseVersion::stable(&semver("2.0.0"));
-        let not_found = plan_file_updates(
+    fn treats_dot_prefixed_paths_as_the_same_file() {
+        let files = [
+            file(
+                "gradle.properties",
+                Locator::Properties {
+                    key: "version".into(),
+                },
+            ),
+            file(
+                "./gradle.properties",
+                Locator::Properties {
+                    key: "appVersion".into(),
+                },
+            ),
+        ];
+        assert_eq!(
+            plan_file_updates(
+                &files,
+                &ReleaseVersion::stable(&semver("2.0.0")),
+                read_from(&[("gradle.properties", "version=1.0.0\nappVersion=1.0.0\n")])
+            )
+            .unwrap(),
+            vec![FileChange {
+                path: "gradle.properties".into(),
+                before: "version=1.0.0\nappVersion=1.0.0\n".into(),
+                after: "version=2.0.0\nappVersion=2.0.0\n".into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn fails_when_a_required_locator_matches_nothing() {
+        let result = plan_file_updates(
             &[file("README.md", Locator::Markers)],
-            &stable,
+            &ReleaseVersion::stable(&semver("2.0.0")),
             read_from(&[("README.md", "no markers\n")]),
         );
-        let unreadable = plan_file_updates(
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "cannot update README.md: `gregor:version` or `gregor:start` marker not found"
+        );
+    }
+
+    #[test]
+    fn fails_on_parse_errors_even_for_optional_files() {
+        let files = [FileConfig {
+            required: false,
+            ..file(
+                "gradle.properties",
+                Locator::Properties {
+                    key: "version".into(),
+                },
+            )
+        }];
+        let result = plan_file_updates(
+            &files,
+            &ReleaseVersion::stable(&semver("2.0.0")),
+            read_from(&[("gradle.properties", "version=1.0.0\nversion=1.0.0\n")]),
+        );
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "cannot update gradle.properties: cannot parse file: property `version` is assigned more than once (lines 1 and 2)"
+        );
+    }
+
+    #[test]
+    fn fails_when_a_file_cannot_be_read() {
+        let result = plan_file_updates(
             &[file("missing.md", Locator::Markers)],
-            &stable,
+            &ReleaseVersion::stable(&semver("2.0.0")),
             read_from(&[]),
         );
         assert_eq!(
-            [
-                not_found.unwrap_err().to_string(),
-                unreadable.unwrap_err().to_string(),
-            ],
-            [
-                "cannot update README.md: `gregor:version` or `gregor:start` marker not found",
-                "cannot read missing.md: no such file",
-            ]
+            result.unwrap_err().to_string(),
+            "cannot read missing.md: no such file"
         );
     }
 }

@@ -8,7 +8,7 @@ use std::ops::Range;
 use super::{FileUpdater, UpdateError, escape_quoted, splice};
 
 /// Replaces the content of the string literal a JSON pointer such as `/version`
-/// points to. The first occurrence of a duplicated key wins.
+/// points to. When an object repeats a key, only its first occurrence is followed.
 pub struct JsonUpdater {
     pub pointer: String,
 }
@@ -24,6 +24,7 @@ impl FileUpdater for JsonUpdater {
         let mut scanner = Scanner {
             src: content,
             pos: 0,
+            depth: 0,
         };
         let found = scanner.document(&tokens).map_err(|error| match error {
             ScanError::NotAString => UpdateError::Parse {
@@ -31,6 +32,9 @@ impl FileUpdater for JsonUpdater {
             },
             ScanError::Invalid { pos, expected } => UpdateError::Parse {
                 message: format!("invalid JSON at byte {pos}: expected {expected}"),
+            },
+            ScanError::TooDeep { pos } => UpdateError::Parse {
+                message: format!("JSON at byte {pos} is nested deeper than {MAX_DEPTH} levels"),
             },
         })?;
         let span = found.ok_or_else(|| UpdateError::NotFound {
@@ -40,14 +44,20 @@ impl FileUpdater for JsonUpdater {
     }
 }
 
+/// Deepest nesting of objects and arrays the scanner accepts.
+const MAX_DEPTH: usize = 128;
+
 enum ScanError {
     NotAString,
     Invalid { pos: usize, expected: &'static str },
+    TooDeep { pos: usize },
 }
 
 struct Scanner<'a> {
     src: &'a str,
     pos: usize,
+    /// Number of objects and arrays the cursor is inside.
+    depth: usize,
 }
 
 impl Scanner<'_> {
@@ -74,9 +84,13 @@ impl Scanner<'_> {
                 let (_, span) = self.string()?;
                 Ok(is_target.then_some(span))
             }
-            _ if is_target => Err(ScanError::NotAString),
-            Some('{') => self.object(path),
-            Some('[') => self.array(path),
+            _ if is_target => {
+                // A syntax error in the target is the more useful report.
+                self.value(None)?;
+                Err(ScanError::NotAString)
+            }
+            Some('{') => self.nested(|scanner| scanner.object(path)),
+            Some('[') => self.nested(|scanner| scanner.array(path)),
             Some('t') => self.literal("true"),
             Some('f') => self.literal("false"),
             Some('n') => self.literal("null"),
@@ -85,9 +99,24 @@ impl Scanner<'_> {
         }
     }
 
+    /// Runs `scan` one nesting level deeper, failing beyond [`MAX_DEPTH`].
+    fn nested(
+        &mut self,
+        scan: impl FnOnce(&mut Self) -> Result<Option<Range<usize>>, ScanError>,
+    ) -> Result<Option<Range<usize>>, ScanError> {
+        if self.depth == MAX_DEPTH {
+            return Err(ScanError::TooDeep { pos: self.pos });
+        }
+        self.depth += 1;
+        let result = scan(self);
+        self.depth -= 1;
+        result
+    }
+
     fn object(&mut self, path: Option<&[String]>) -> Result<Option<Range<usize>>, ScanError> {
         self.pos += 1;
         let mut found = None;
+        let mut followed_key = false;
         self.skip_whitespace();
         if self.eat('}') {
             return Ok(None);
@@ -102,10 +131,13 @@ impl Scanner<'_> {
             if !self.eat(':') {
                 return Err(self.invalid("`:`"));
             }
-            let child = path
-                .and_then(<[String]>::split_first)
-                .filter(|(head, _)| found.is_none() && **head == key)
-                .map(|(_, rest)| rest);
+            let child = match path.and_then(<[String]>::split_first) {
+                Some((head, rest)) if !followed_key && *head == key => {
+                    followed_key = true;
+                    Some(rest)
+                }
+                _ => None,
+            };
             let result = self.value(child)?;
             found = found.or(result);
             if !self.separator('}')? {
@@ -188,7 +220,8 @@ impl Scanner<'_> {
         }
     }
 
-    /// Decodes the escape sequence after a backslash.
+    /// Decodes the escape sequence after a backslash. Lone surrogates, which JSON
+    /// allows, decode to U+FFFD.
     fn escape(&mut self) -> Result<char, ScanError> {
         let c = self
             .peek()
@@ -204,20 +237,19 @@ impl Scanner<'_> {
             'r' => '\r',
             't' => '\t',
             'u' => {
-                let high = self.hex4()?;
-                if (0xD800..0xDC00).contains(&high) {
-                    if !self.src[self.pos..].starts_with("\\u") {
-                        return Err(self.invalid("a low surrogate"));
+                let code = self.hex4(self.pos)?;
+                self.pos += 4;
+                let low = self.src[self.pos..]
+                    .strip_prefix("\\u")
+                    .and_then(|_| self.hex4(self.pos + 2).ok())
+                    .filter(|low| (0xDC00..0xE000).contains(low));
+                match low {
+                    Some(low) if (0xD800..0xDC00).contains(&code) => {
+                        self.pos += 6;
+                        let pair = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                        char::from_u32(pair).unwrap_or(char::REPLACEMENT_CHARACTER)
                     }
-                    self.pos += 2;
-                    let low = self.hex4()?;
-                    if !(0xDC00..0xE000).contains(&low) {
-                        return Err(self.invalid("a low surrogate"));
-                    }
-                    let code = 0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00);
-                    char::from_u32(code).ok_or_else(|| self.invalid("a unicode scalar"))?
-                } else {
-                    char::from_u32(high).ok_or_else(|| self.invalid("a unicode scalar"))?
+                    _ => char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER),
                 }
             }
             _ => {
@@ -227,15 +259,16 @@ impl Scanner<'_> {
         })
     }
 
-    fn hex4(&mut self) -> Result<u32, ScanError> {
-        let digits = self
-            .src
-            .get(self.pos..self.pos + 4)
+    /// The four hex digits at `pos`.
+    fn hex4(&self, pos: usize) -> Result<u32, ScanError> {
+        self.src
+            .get(pos..pos + 4)
             .filter(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()))
-            .ok_or_else(|| self.invalid("four hex digits"))?;
-        let code = u32::from_str_radix(digits, 16).map_err(|_| self.invalid("four hex digits"))?;
-        self.pos += 4;
-        Ok(code)
+            .and_then(|digits| u32::from_str_radix(digits, 16).ok())
+            .ok_or(ScanError::Invalid {
+                pos,
+                expected: "four hex digits",
+            })
     }
 
     fn literal(&mut self, word: &'static str) -> Result<Option<Range<usize>>, ScanError> {
@@ -247,15 +280,32 @@ impl Scanner<'_> {
         }
     }
 
-    /// Skips a number. Checks only its character set; the exact grammar does not matter
-    /// for locating a string.
+    /// Skips a number: `-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?`.
     fn number(&mut self) -> Result<Option<Range<usize>>, ScanError> {
-        let rest = &self.src[self.pos..];
-        let len = rest
-            .find(|c: char| !matches!(c, '0'..='9' | '-' | '+' | '.' | 'e' | 'E'))
-            .unwrap_or(rest.len());
-        self.pos += len;
+        self.eat('-');
+        if !self.eat('0') && !self.digits() {
+            return Err(self.invalid("a digit"));
+        }
+        if self.eat('.') && !self.digits() {
+            return Err(self.invalid("a digit"));
+        }
+        if self.eat('e') || self.eat('E') {
+            if !self.eat('+') {
+                self.eat('-');
+            }
+            if !self.digits() {
+                return Err(self.invalid("a digit"));
+            }
+        }
         Ok(None)
+    }
+
+    /// Skips ASCII digits; `false` if there were none.
+    fn digits(&mut self) -> bool {
+        let rest = &self.src[self.pos..];
+        let len = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+        self.pos += len;
+        len > 0
     }
 
     fn skip_whitespace(&mut self) {
@@ -370,36 +420,192 @@ mod tests {
     }
 
     #[test]
-    fn reports_missing_pointers_non_strings_and_invalid_json() {
+    fn keeps_crlf_line_endings() {
         assert_eq!(
-            [
-                updater("/missing").update(PACKAGE_JSON, "2.0.0"),
-                updater("/files/2").update(PACKAGE_JSON, "2.0.0"),
-                updater("/files/01").update(PACKAGE_JSON, "2.0.0"),
-                updater("/name/version").update(PACKAGE_JSON, "2.0.0"),
-                updater("/engines").update(PACKAGE_JSON, "2.0.0"),
-                updater("/version").update(r#"{"version": "1.0.0",}"#, "2.0.0"),
-            ],
-            [
-                Err(UpdateError::NotFound {
-                    locator: "JSON pointer `/missing`".into()
-                }),
-                Err(UpdateError::NotFound {
-                    locator: "JSON pointer `/files/2`".into()
-                }),
-                Err(UpdateError::NotFound {
-                    locator: "JSON pointer `/files/01`".into()
-                }),
-                Err(UpdateError::NotFound {
-                    locator: "JSON pointer `/name/version`".into()
-                }),
+            updater("/version").update("{\r\n  \"version\": \"1.0.0\"\r\n}\r\n", "2.0.0"),
+            Ok("{\r\n  \"version\": \"2.0.0\"\r\n}\r\n".to_owned())
+        );
+    }
+
+    #[test]
+    fn reports_a_missing_key() {
+        assert_eq!(
+            updater("/version").update(r#"{"name": "x"}"#, "2.0.0"),
+            Err(UpdateError::NotFound {
+                locator: "JSON pointer `/version`".into()
+            })
+        );
+    }
+
+    #[test]
+    fn reports_an_array_index_out_of_range() {
+        assert_eq!(
+            updater("/files/1").update(r#"{"files": ["a"]}"#, "2.0.0"),
+            Err(UpdateError::NotFound {
+                locator: "JSON pointer `/files/1`".into()
+            })
+        );
+    }
+
+    #[test]
+    fn does_not_read_an_index_with_a_leading_zero() {
+        assert_eq!(
+            updater("/files/01").update(r#"{"files": ["a", "b"]}"#, "2.0.0"),
+            Err(UpdateError::NotFound {
+                locator: "JSON pointer `/files/01`".into()
+            })
+        );
+    }
+
+    #[test]
+    fn reports_a_pointer_through_a_string() {
+        assert_eq!(
+            updater("/name/version").update(r#"{"name": "x"}"#, "2.0.0"),
+            Err(UpdateError::NotFound {
+                locator: "JSON pointer `/name/version`".into()
+            })
+        );
+    }
+
+    #[test]
+    fn follows_only_the_first_occurrence_of_a_repeated_key() {
+        assert_eq!(
+            updater("/a/version")
+                .update(r#"{"a": {"x": "1"}, "a": {"version": "1.0.0"}}"#, "2.0.0"),
+            Err(UpdateError::NotFound {
+                locator: "JSON pointer `/a/version`".into()
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_a_target_that_is_not_a_string() {
+        assert_eq!(
+            updater("/version").update(r#"{"version": {"major": 1}}"#, "2.0.0"),
+            Err(UpdateError::Parse {
+                message: "JSON pointer `/version` does not point to a string".into()
+            })
+        );
+    }
+
+    #[test]
+    fn reports_a_syntax_error_in_the_target_before_its_type() {
+        assert_eq!(
+            updater("/version").update(r#"{"version": {"major": 01}}"#, "2.0.0"),
+            Err(UpdateError::Parse {
+                message: "invalid JSON at byte 23: expected `,` or `}`".into()
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_a_trailing_comma() {
+        assert_eq!(
+            updater("/version").update(r#"{"version": "1.0.0",}"#, "2.0.0"),
+            Err(UpdateError::Parse {
+                message: "invalid JSON at byte 20: expected an object key".into()
+            })
+        );
+    }
+
+    #[test]
+    fn accepts_only_numbers_of_the_json_grammar() {
+        let cases = [
+            (
+                r#"{"a": 1.5e-3, "version": "1"}"#,
+                Ok(r#"{"a": 1.5e-3, "version": "2.0.0"}"#.to_owned()),
+            ),
+            (
+                r#"{"a": -0, "version": "1"}"#,
+                Ok(r#"{"a": -0, "version": "2.0.0"}"#.to_owned()),
+            ),
+            (
+                r#"{"a": 01, "version": "1"}"#,
                 Err(UpdateError::Parse {
-                    message: "JSON pointer `/engines` does not point to a string".into()
+                    message: "invalid JSON at byte 7: expected `,` or `}`".into(),
                 }),
+            ),
+            (
+                r#"{"a": 1., "version": "1"}"#,
                 Err(UpdateError::Parse {
-                    message: "invalid JSON at byte 20: expected an object key".into()
+                    message: "invalid JSON at byte 8: expected a digit".into(),
                 }),
-            ]
+            ),
+            (
+                r#"{"a": .5, "version": "1"}"#,
+                Err(UpdateError::Parse {
+                    message: "invalid JSON at byte 6: expected a value".into(),
+                }),
+            ),
+            (
+                r#"{"a": 1e, "version": "1"}"#,
+                Err(UpdateError::Parse {
+                    message: "invalid JSON at byte 8: expected a digit".into(),
+                }),
+            ),
+            (
+                r#"{"a": +1, "version": "1"}"#,
+                Err(UpdateError::Parse {
+                    message: "invalid JSON at byte 6: expected a value".into(),
+                }),
+            ),
+            (
+                r#"{"a": -, "version": "1"}"#,
+                Err(UpdateError::Parse {
+                    message: "invalid JSON at byte 7: expected a digit".into(),
+                }),
+            ),
+        ];
+        let results = cases
+            .clone()
+            .map(|(content, _)| updater("/version").update(content, "2.0.0"));
+        assert_eq!(results, cases.map(|(_, expected)| expected));
+    }
+
+    #[test]
+    fn matches_keys_with_lone_surrogates_as_replacement_characters() {
+        let cases = [
+            (
+                "/\u{fffd}A",
+                r#"{"\ud800\u0041": "1.0.0"}"#,
+                r#"{"\ud800\u0041": "2.0.0"}"#,
+            ),
+            (
+                "/\u{fffd}",
+                r#"{"\udc00": "1.0.0"}"#,
+                r#"{"\udc00": "2.0.0"}"#,
+            ),
+        ];
+        let results = cases.map(|(pointer, content, _)| updater(pointer).update(content, "2.0.0"));
+        assert_eq!(
+            results,
+            cases.map(|(_, _, expected)| Ok(expected.to_owned()))
+        );
+    }
+
+    #[test]
+    fn accepts_128_levels_of_nesting() {
+        let content = format!(
+            r#"{{"version": "1.0.0", "deep": {}{}}}"#,
+            "[".repeat(127),
+            "]".repeat(127)
+        );
+        let expected = format!(
+            r#"{{"version": "2.0.0", "deep": {}{}}}"#,
+            "[".repeat(127),
+            "]".repeat(127)
+        );
+        assert_eq!(updater("/version").update(&content, "2.0.0"), Ok(expected));
+    }
+
+    #[test]
+    fn rejects_nesting_deeper_than_128_levels() {
+        let content = format!("{}{}", "[".repeat(129), "]".repeat(129));
+        assert_eq!(
+            updater("/0").update(&content, "2.0.0"),
+            Err(UpdateError::Parse {
+                message: "JSON at byte 128 is nested deeper than 128 levels".into()
+            })
         );
     }
 }

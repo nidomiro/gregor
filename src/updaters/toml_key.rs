@@ -15,13 +15,24 @@ impl FileUpdater for TomlUpdater {
             message: error.to_string(),
         })?;
         let mut item = document.as_item();
+        let mut walked = Vec::new();
         for segment in self.key.split('.') {
+            if item.is_array_of_tables() {
+                return Err(UpdateError::Parse {
+                    message: format!(
+                        "TOML key `{}` goes through the array of tables `[[{}]]`, which is not supported",
+                        self.key,
+                        walked.join(".")
+                    ),
+                });
+            }
             item = item
                 .as_table_like()
                 .and_then(|table| table.get(segment))
                 .ok_or_else(|| UpdateError::NotFound {
                     locator: format!("TOML key `{}`", self.key),
                 })?;
+            walked.push(segment);
         }
         let not_a_string = || UpdateError::Parse {
             message: format!("TOML key `{}` is not a string", self.key),
@@ -126,25 +137,54 @@ version = "9.9.9"
     }
 
     #[test]
-    fn reports_missing_keys_and_non_string_values() {
-        let content = "[package]\nname = \"gregor\"\nversion = 1\n";
+    fn keeps_crlf_line_endings() {
         assert_eq!(
-            [
-                updater("package.edition").update(content, "2.0.0"),
-                updater("workspace.package.version").update(content, "2.0.0"),
-                updater("package.version").update(content, "2.0.0"),
-            ],
-            [
-                Err(UpdateError::NotFound {
-                    locator: "TOML key `package.edition`".into()
-                }),
-                Err(UpdateError::NotFound {
-                    locator: "TOML key `workspace.package.version`".into()
-                }),
-                Err(UpdateError::Parse {
-                    message: "TOML key `package.version` is not a string".into()
-                }),
-            ]
+            updater("package.version").update(
+                "[package]\r\nname = \"x\"\r\nversion = \"1.0.0\"\r\n",
+                "2.0.0"
+            ),
+            Ok("[package]\r\nname = \"x\"\r\nversion = \"2.0.0\"\r\n".to_owned())
+        );
+    }
+
+    #[test]
+    fn reports_a_missing_key() {
+        assert_eq!(
+            updater("package.edition").update("[package]\nversion = \"1.0.0\"\n", "2.0.0"),
+            Err(UpdateError::NotFound {
+                locator: "TOML key `package.edition`".into()
+            })
+        );
+    }
+
+    #[test]
+    fn reports_a_missing_table() {
+        assert_eq!(
+            updater("workspace.package.version")
+                .update("[package]\nversion = \"1.0.0\"\n", "2.0.0"),
+            Err(UpdateError::NotFound {
+                locator: "TOML key `workspace.package.version`".into()
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_a_value_that_is_not_a_string() {
+        assert_eq!(
+            updater("package.version").update("[package]\nversion = 1\n", "2.0.0"),
+            Err(UpdateError::Parse {
+                message: "TOML key `package.version` is not a string".into()
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_a_path_through_an_array_of_tables() {
+        assert_eq!(
+            updater("bin.version").update("[[bin]]\nname = \"a\"\nversion = \"1.0.0\"\n", "2.0.0"),
+            Err(UpdateError::Parse {
+                message: "TOML key `bin.version` goes through the array of tables `[[bin]]`, which is not supported".into()
+            })
         );
     }
 }
