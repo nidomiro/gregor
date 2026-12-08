@@ -110,7 +110,9 @@ runs:
         } >> "$GITHUB_OUTPUT"
 
     - name: Install gregor
-      uses: jdx/mise-action@v5
+      # Pinned to a full commit SHA: repositories that require SHA-pinned actions also
+      # apply that rule to actions used inside this composite action.
+      uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
       with:
         working_directory: ${{ steps.tool.outputs.dir }}
         install_args: ${{ steps.tool.outputs.spec }}
