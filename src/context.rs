@@ -145,8 +145,9 @@ impl<'a, R: Repo> Context<'a, R> {
     /// Reads `HEAD`, all releases (tags matching the tag template, `reachable` relative
     /// to `HEAD`), and the GitHub repository of the `origin` remote. Fails on a
     /// repository without commits and on a shallow clone. Tags that do not match the
-    /// template are ignored; matching tags with an invalid version become warnings. A
-    /// missing or non-GitHub `origin` only means entries carry no links.
+    /// template and floating tags (`v1`, `v1.2`) are ignored; matching tags with an
+    /// invalid version become warnings. A missing or non-GitHub `origin` only means
+    /// entries carry no links.
     pub fn load(repo: &'a R, config: &'a Config) -> Result<Self, ContextError> {
         let head = repo.head()?;
         if repo.is_shallow()? {

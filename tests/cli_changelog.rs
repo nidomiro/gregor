@@ -333,11 +333,12 @@ fn without_flags_and_without_changes_says_there_is_nothing_to_release() {
 }
 
 #[test]
-fn ignores_foreign_tags_and_warns_about_invalid_versions_without_a_config_file() {
+fn ignores_foreign_and_floating_tags_and_warns_about_invalid_versions_without_a_config_file() {
     let repo = TestRepo::new();
     repo.commit("feat: load single keys");
     repo.tag("v0.1.0");
     repo.tag("latest");
+    repo.tag("v0");
     repo.tag("v0.1");
     repo.tag("v0.2.0-SNAPSHOT");
 
@@ -354,8 +355,6 @@ fn ignores_foreign_tags_and_warns_about_invalid_versions_without_a_config_file()
             ),
             stderr: format!(
                 "warning: no gregor.toml in {}; using the default configuration\n\
-                 warning: ignoring tag `v0.1`: it matches the tag template, but `0.1` is not \
-                 `major.minor.patch` or `major.minor.patch-<channel>.<n>` with a configured channel\n\
                  warning: ignoring tag `v0.2.0-SNAPSHOT`: it matches the tag template, but \
                  `0.2.0-SNAPSHOT` is not `major.minor.patch` or `major.minor.patch-<channel>.<n>` \
                  with a configured channel\n",

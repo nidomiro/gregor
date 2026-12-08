@@ -30,7 +30,8 @@ pub struct TagTemplateError(pub String);
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TagParseError {
-    /// Prefix or suffix differ: the tag is not one of gregor's tags.
+    /// Prefix or suffix differ, or the version part is a floating `<major>` or
+    /// `<major>.<minor>` (e.g. `v1` for GitHub Actions): not one of gregor's tags.
     #[error("tag does not match the tag template")]
     NoMatch,
     /// Prefix and suffix match, but the version part is not a release version.
@@ -57,6 +58,7 @@ impl TagTemplate {
         let version = tag
             .strip_prefix(&self.prefix)
             .and_then(|rest| rest.strip_suffix(&self.suffix))
+            .filter(|version| !is_floating(version))
             .ok_or(TagParseError::NoMatch)?;
         let invalid = || TagParseError::InvalidVersion {
             tag: tag.to_owned(),
@@ -64,6 +66,15 @@ impl TagTemplate {
         };
         let semver = semver::Version::parse(version).map_err(|_| invalid())?;
         ReleaseVersion::parse(&semver, channels).map_err(|_| invalid())
+    }
+}
+
+/// `<major>` or `<major>.<minor>`, digits only: a tag that moves along a version line.
+fn is_floating(version: &str) -> bool {
+    let number = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    match version.split_once('.') {
+        Some((major, minor)) => number(major) && number(minor),
+        None => number(version),
     }
 }
 
@@ -118,15 +129,22 @@ mod tests {
     }
 
     #[test]
-    fn distinguishes_foreign_tags_from_invalid_versions() {
+    fn distinguishes_foreign_and_floating_tags_from_invalid_versions() {
         let template = TagTemplate::new("v{version}").unwrap();
         assert_eq!(
-            ["latest", "v1.0", "v1.0.0-SNAPSHOT"].map(|tag| template.parse(tag, &channels())),
+            ["latest", "v1", "v1.0", "v1.x", "v1.", "v1.0.0-SNAPSHOT"]
+                .map(|tag| template.parse(tag, &channels())),
             [
                 Err(TagParseError::NoMatch),
+                Err(TagParseError::NoMatch),
+                Err(TagParseError::NoMatch),
                 Err(TagParseError::InvalidVersion {
-                    tag: "v1.0".into(),
-                    version: "1.0".into()
+                    tag: "v1.x".into(),
+                    version: "1.x".into()
+                }),
+                Err(TagParseError::InvalidVersion {
+                    tag: "v1.".into(),
+                    version: "1.".into()
                 }),
                 Err(TagParseError::InvalidVersion {
                     tag: "v1.0.0-SNAPSHOT".into(),
