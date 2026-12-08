@@ -5,6 +5,15 @@
     "helpers:pinGitHubActionDigests",
     ":semanticCommits"
   ],
+  "github-actions": {
+    "description": "Besides workflows and action.yml: the example workflow and the YAML snippets in the docs.",
+    "managerFilePatterns": [
+      "/(^|/)docs/examples/.+\\.ya?ml$/",
+      "/(^|/)README\\.md$/",
+      "/(^|/)docs/.+\\.md$/"
+    ]
+  },
+  "ignorePaths": [],
   "schedule": ["before 6am on monday"],
   "lockFileMaintenance": {
     "enabled": true,

@@ -123,7 +123,7 @@ The action installs gregor (via [mise](https://github.com/jdx/mise-action)) and 
 command:
 
 ```yaml
-- uses: nidomiro/gregor@v0
+- uses: nidomiro/gregor@b3eb7fa231038c6a93b7f222d588ec471c849e86 # v0.1.0
   id: plan
   with:
     command: plan
@@ -151,9 +151,11 @@ commit, and a `publish` job that only runs when a release was created. It runs o
 The outputs are gregor's [step outputs](#ci-outputs): `release_planned`,
 `release_created`, `version`, `tag`, `channel`, `prerelease`, and `sha`. The action also
 puts `gregor` on the `PATH` of later steps, e.g. for
-`gregor changelog --all > CHANGELOG.md` in a build. Pin the action to a major version
-(`@v0`) or an exact release (`@v0.2.0`); it installs the gregor version it was released <!-- gregor:version -->
-with unless you set `version`.
+`gregor changelog --all > CHANGELOG.md` in a build. Pin the action to a commit SHA (as in
+the examples), a major version (`@v0`) or an exact release (`@v0.2.0`); it installs the gregor <!-- gregor:version -->
+version it was released with unless you set `version`. The action pins the actions it
+uses itself to commit SHAs, so it also works in repositories that only allow SHA-pinned
+actions.
 
 ## CLI reference
 
@@ -483,17 +485,17 @@ git switch -c hotfix/1.0 v1.0.0
 
      ```yaml
      - id: app-token
-       uses: actions/create-github-app-token@v3
+       uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
        with:
          client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-     - uses: actions/checkout@v7
+     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
        with:
          ref: ${{ github.ref_name }}
          fetch-depth: 0
          token: ${{ steps.app-token.outputs.token }}
      # … git identity …
-     - uses: nidomiro/gregor@v0
+     - uses: nidomiro/gregor@b3eb7fa231038c6a93b7f222d588ec471c849e86 # v0.1.0
        with:
          command: release
          token: ${{ steps.app-token.outputs.token }}
