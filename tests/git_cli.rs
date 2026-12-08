@@ -789,6 +789,24 @@ fn remote_tag_resolves_annotated_and_lightweight_tags_and_absent_ones() {
 }
 
 #[test]
+fn remote_branch_resolves_branches_and_absent_ones() {
+    let (repo, _origin) = repo_with_origin();
+    let initial = repo.rev_parse("HEAD");
+    repo.git(&["tag", "main-tag"]);
+    repo.git(&["push", "--quiet", "origin", "main-tag"]);
+    let cli = repo.cli();
+
+    let result = (
+        cli.remote_branch("origin", "main").expect("ls-remote"),
+        cli.remote_branch("origin", "main-tag").expect("ls-remote"),
+        cli.remote_branch("origin", "hotfix/1.0")
+            .expect("ls-remote"),
+    );
+
+    assert_eq!(result, (Some(initial), None, None));
+}
+
+#[test]
 fn remote_tag_asks_the_push_url() {
     let (repo, origin) = repo_with_origin();
     let initial = repo.rev_parse("HEAD");

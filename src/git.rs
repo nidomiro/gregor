@@ -115,6 +115,10 @@ pub trait Repo {
     /// the remote's push URL, where [`Repo::push_atomic`] pushes to.
     fn remote_tag(&self, remote: &str, tag: &str) -> Result<Option<CommitId>, GitError>;
 
+    /// Commit `branch` points to on `remote`, `None` if the remote lacks it. Asks the
+    /// remote's push URL, like [`Repo::remote_tag`].
+    fn remote_branch(&self, remote: &str, branch: &str) -> Result<Option<CommitId>, GitError>;
+
     /// Fetch URL of `remote` with `insteadOf` rewrites applied, `None` if there is no
     /// such remote.
     fn remote_url(&self, remote: &str) -> Result<Option<String>, GitError>;
@@ -212,6 +216,30 @@ impl GitCli {
         args.extend(os_args(["--", remote]));
         let output = self.run(args)?;
         Ok(Some(output.trim_end().to_owned()))
+    }
+
+    /// Commit `reference` points to (peeled) at the push URL of `remote`.
+    fn remote_commit(&self, remote: &str, reference: &str) -> Result<Option<CommitId>, GitError> {
+        // `remote.<name>.pushurl` may differ from the fetch URL `ls-remote` would use.
+        let push_url = self.configured_remote_url(remote, &["--push"])?;
+        let peeled_reference = format!("{reference}^{{}}");
+        let output = self.run([
+            "ls-remote",
+            "--",
+            push_url.as_deref().unwrap_or(remote),
+            reference,
+            peeled_reference.as_str(),
+        ])?;
+        let mut direct = None;
+        let mut peeled = None;
+        for line in output.lines() {
+            match line.split_once('\t') {
+                Some((id, name)) if name == peeled_reference => peeled = Some(id),
+                Some((id, name)) if name == reference => direct = Some(id),
+                _ => {}
+            }
+        }
+        Ok(peeled.or(direct).map(|id| CommitId(id.to_owned())))
     }
 }
 
@@ -481,33 +509,37 @@ impl Repo for GitCli {
     }
 
     fn remote_tag(&self, remote: &str, tag: &str) -> Result<Option<CommitId>, GitError> {
-        // `remote.<name>.pushurl` may differ from the fetch URL `ls-remote` would use.
-        let push_url = self.configured_remote_url(remote, &["--push"])?;
-        let reference = format!("refs/tags/{tag}");
-        let peeled_reference = format!("{reference}^{{}}");
-        let output = self.run([
-            "ls-remote",
-            "--tags",
-            "--",
-            push_url.as_deref().unwrap_or(remote),
-            reference.as_str(),
-            peeled_reference.as_str(),
-        ])?;
-        let mut direct = None;
-        let mut peeled = None;
-        for line in output.lines() {
-            match line.split_once('\t') {
-                Some((id, name)) if name == peeled_reference => peeled = Some(id),
-                Some((id, name)) if name == reference => direct = Some(id),
-                _ => {}
-            }
-        }
-        Ok(peeled.or(direct).map(|id| CommitId(id.to_owned())))
+        self.remote_commit(remote, &format!("refs/tags/{tag}"))
+    }
+
+    fn remote_branch(&self, remote: &str, branch: &str) -> Result<Option<CommitId>, GitError> {
+        self.remote_commit(remote, &format!("refs/heads/{branch}"))
     }
 
     fn remote_url(&self, remote: &str) -> Result<Option<String>, GitError> {
         self.configured_remote_url(remote, &[])
     }
+}
+
+/// `text` with the user info of every `scheme://user:password@host` URL in it replaced
+/// by `***`, so that credentials in remote URLs never reach the output.
+pub fn redact_credentials(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(scheme_end) = rest.find("://") {
+        let authority_start = scheme_end + 3;
+        out.push_str(&rest[..authority_start]);
+        rest = &rest[authority_start..];
+        let authority_end = rest
+            .find(|c: char| c == '/' || c.is_whitespace())
+            .unwrap_or(rest.len());
+        if let Some(at) = rest[..authority_end].rfind('@') {
+            out.push_str("***");
+            rest = &rest[at..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 fn os_args<I, S>(args: I) -> Vec<OsString>
@@ -519,10 +551,12 @@ where
 }
 
 fn display_args(args: &[OsString]) -> String {
-    args.iter()
+    let args = args
+        .iter()
         .map(|arg| arg.to_string_lossy())
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" ");
+    redact_credentials(&args)
 }
 
 /// Stdout of a successful run, otherwise [`GitError::Command`].
@@ -591,5 +625,38 @@ mod tests {
             .map(|(_, _, message)| format!("`git push` failed: {message}"))
             .collect();
         assert_eq!(messages, expected);
+    }
+
+    #[test]
+    fn credentials_in_urls_are_redacted() {
+        let cases = [
+            (
+                "https://x-access-token:ghs_secret@github.com/o/r.git",
+                "https://***@github.com/o/r.git",
+            ),
+            ("https://ghp_secret@github.com", "https://***@github.com"),
+            (
+                "ls-remote -- https://u:p@host/a@b refs/tags/v1 ssh://git@host/x",
+                "ls-remote -- https://***@host/a@b refs/tags/v1 ssh://***@host/x",
+            ),
+            (
+                "https://github.com/o/r.git git@github.com:o/r.git /srv/a@b",
+                "https://github.com/o/r.git git@github.com:o/r.git /srv/a@b",
+            ),
+        ];
+
+        let redacted = cases.map(|(text, _)| redact_credentials(text));
+
+        assert_eq!(redacted, cases.map(|(_, expected)| expected.to_owned()));
+    }
+
+    #[test]
+    fn displayed_args_hide_credentials() {
+        let args = os_args(["push", "--", "https://user:secret@example.com/r.git", "v1"]);
+
+        assert_eq!(
+            display_args(&args),
+            "push -- https://***@example.com/r.git v1"
+        );
     }
 }
