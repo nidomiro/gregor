@@ -1,0 +1,35 @@
+[tools]
+rust = { version = "1.100.1", components = "rustfmt,clippy" }
+"aqua:nextest-rs/nextest/cargo-nextest" = "0.9.152"
+cargo-deny = "0.22.3"
+cargo-insta = "1.49.0"
+actionlint = "1.7.12"
+shellcheck = "0.12.0"
+
+[tasks.fmt]
+description = "Format all Rust sources"
+run = "cargo fmt --all"
+
+[tasks."fmt:check"]
+description = "Check formatting"
+run = "cargo fmt --all --check"
+
+[tasks.lint]
+description = "Run clippy, warnings are errors"
+run = "cargo clippy --all-targets --locked -- -D warnings"
+
+[tasks.test]
+description = "Run unit, integration, and doc tests"
+run = ["cargo nextest run --locked --no-tests=pass", "cargo test --doc --locked"]
+
+[tasks.deny]
+description = "Check dependency licenses and advisories"
+run = "cargo deny check"
+
+[tasks.actionlint]
+description = "Lint GitHub workflows"
+run = "actionlint"
+
+[tasks.check]
+description = "Everything CI runs"
+depends = ["fmt:check", "lint", "test", "deny", "actionlint"]

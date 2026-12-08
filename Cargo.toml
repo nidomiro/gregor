@@ -1,0 +1,22 @@
+[package]
+name = "gregor"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+description = "Versions and releases applications in git repositories based on Conventional Commits"
+repository = "https://github.com/nidomiro/gregor"
+license-file = "LICENSE"
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+globset = "0.4.22"
+regex = "1.13.2"
+semver = { version = "1.0.28", features = ["serde"] }
+serde = { version = "1.0.229", features = ["derive"] }
+thiserror = "2.0.21"
+toml = "1.2.3"
+
+[dev-dependencies]
+pretty_assertions = "1.4.1"
