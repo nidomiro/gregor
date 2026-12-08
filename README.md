@@ -37,10 +37,10 @@ reads the same commits, but releases differently:
 <!-- gregor:start -->
 ```sh
 # mise (https://mise.jdx.dev)
-mise use github:nidomiro/gregor@0.1.0
+mise use github:nidomiro/gregor@0.2.0
 
 # from source
-cargo install --locked --git https://github.com/nidomiro/gregor --tag v0.1.0
+cargo install --locked --git https://github.com/nidomiro/gregor --tag v0.2.0
 ```
 <!-- gregor:end -->
 
@@ -152,7 +152,7 @@ The outputs are gregor's [step outputs](#ci-outputs): `release_planned`,
 `release_created`, `version`, `tag`, `channel`, `prerelease`, and `sha`. The action also
 puts `gregor` on the `PATH` of later steps, e.g. for
 `gregor changelog --all > CHANGELOG.md` in a build. Pin the action to a major version
-(`@v0`) or an exact release (`@v0.1.0`); it installs the gregor version it was released <!-- gregor:version -->
+(`@v0`) or an exact release (`@v0.2.0`); it installs the gregor version it was released <!-- gregor:version -->
 with unless you set `version`.
 
 ## CLI reference
