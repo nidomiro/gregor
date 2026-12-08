@@ -69,6 +69,9 @@ pub trait Repo {
         include: &CommitId,
     ) -> Result<Vec<RawCommit>, GitError>;
 
+    /// Committer date of `commit`, in the committer's time zone.
+    fn commit_date(&self, commit: &CommitId) -> Result<jiff::civil::Date, GitError>;
+
     /// Stages `paths` (relative to the repository root) and commits them on the
     /// current branch.
     fn commit_paths(&self, paths: &[PathBuf], message: &str) -> Result<CommitId, GitError>;
@@ -93,7 +96,9 @@ pub trait Repo {
     /// Commit `tag` points to on `remote` (peeled), `None` if the remote lacks it.
     fn remote_tag(&self, remote: &str, tag: &str) -> Result<Option<CommitId>, GitError>;
 
-    fn remote_url(&self, remote: &str) -> Result<String, GitError>;
+    /// URL of `remote` with `insteadOf` rewrites applied, `None` if there is no such
+    /// remote.
+    fn remote_url(&self, remote: &str) -> Result<Option<String>, GitError>;
 }
 
 /// [`Repo`] implementation that runs the `git` CLI, so gregor behaves exactly like the
@@ -302,6 +307,24 @@ impl Repo for GitCli {
             .collect())
     }
 
+    fn commit_date(&self, commit: &CommitId) -> Result<jiff::civil::Date, GitError> {
+        let args = os_args([
+            "log",
+            "-1",
+            "--no-show-signature",
+            "--no-color",
+            "--format=%cs",
+            commit.0.as_str(),
+            "--",
+        ]);
+        let output = self.run(&args)?;
+        let date = output.trim_end();
+        date.parse().map_err(|error| GitError::Output {
+            args: display_args(&args),
+            message: format!("`{date}` is not a date: {error}"),
+        })
+    }
+
     fn commit_paths(&self, paths: &[PathBuf], message: &str) -> Result<CommitId, GitError> {
         let mut add = os_args(["add", "--"]);
         add.extend(paths.iter().map(|path| path.as_os_str().to_owned()));
@@ -408,9 +431,13 @@ impl Repo for GitCli {
         Ok(peeled.or(direct).map(|id| CommitId(id.to_owned())))
     }
 
-    fn remote_url(&self, remote: &str) -> Result<String, GitError> {
+    fn remote_url(&self, remote: &str) -> Result<Option<String>, GitError> {
+        let remotes = self.run(["remote"])?;
+        if !remotes.lines().any(|name| name == remote) {
+            return Ok(None);
+        }
         let output = self.run(["remote", "get-url", "--", remote])?;
-        Ok(output.trim_end().to_owned())
+        Ok(Some(output.trim_end().to_owned()))
     }
 }
 

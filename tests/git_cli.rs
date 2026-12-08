@@ -742,7 +742,7 @@ fn remote_and_tag_names_are_never_parsed_as_options() {
         cli.remote_url("-dash").expect("remote url"),
         cli.remote_tag("-dash", "v1.0.0").expect("ls-remote"),
         cli.push_atomic("-dash", None, "v1.0.0").expect("push"),
-        cli.remote_url("-v").is_err(),
+        cli.remote_url("-v").expect("remote url"),
         cli.remote_tag("--upload-pack=false", "v1.0.0").is_err(),
         cli.push_atomic("--dry-run", None, "v1.0.0").is_err(),
         cli.create_annotated_tag("--force", &initial, "message")
@@ -751,10 +751,10 @@ fn remote_and_tag_names_are_never_parsed_as_options() {
     assert_eq!(
         result,
         (
-            origin.path_str().to_owned(),
+            Some(origin.path_str().to_owned()),
             None,
             PushOutcome::Pushed,
-            true,
+            None,
             true,
             true,
             true,
@@ -800,5 +800,38 @@ fn remote_url_returns_the_configured_url() {
 
     let url = repo.cli().remote_url("origin").expect("remote url");
 
-    assert_eq!(url, "git@github.com:nidomiro/gregor.git");
+    assert_eq!(url, Some("git@github.com:nidomiro/gregor.git".to_owned()));
+}
+
+#[test]
+fn remote_url_of_a_missing_remote_is_none() {
+    let repo = TestRepo::new();
+    repo.git(&["remote", "add", "upstream", "https://github.com/o/r.git"]);
+
+    let url = repo.cli().remote_url("origin").expect("remote url");
+
+    assert_eq!(url, None);
+}
+
+#[test]
+fn commit_date_is_the_committer_date_in_the_committer_time_zone() {
+    let repo = TestRepo::new();
+    let output = isolated(Command::new("git").arg("-C").arg(repo.path()).args([
+        "commit",
+        "--quiet",
+        "--allow-empty",
+        "--message",
+        "feat: x",
+    ]))
+    .env("GIT_AUTHOR_DATE", "2024-01-01T12:00:00+00:00")
+    // 2024-03-01 01:30 at UTC+02:00 is still 2024-02-29 in UTC.
+    .env("GIT_COMMITTER_DATE", "2024-03-01T01:30:00+02:00")
+    .output()
+    .expect("run git");
+    assert!(output.status.success(), "commit failed: {output:?}");
+    let commit = repo.rev_parse("HEAD");
+
+    let date = repo.cli().commit_date(&commit).expect("commit date");
+
+    assert_eq!(date, jiff::civil::date(2024, 3, 1));
 }
