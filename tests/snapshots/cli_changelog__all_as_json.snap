@@ -12,7 +12,9 @@ expression: run.stdout
     "release_notes": [
       {
         "title": "New batching API",
-        "body": "Load many keys at once:\n\n```kotlin\nloader.loadMany(keys)\n```"
+        "body": "Load many keys at once:\n\n```kotlin\nloader.loadMany(keys)\n```",
+        "pull_request": null,
+        "pull_request_url": null
       }
     ],
     "sections": [

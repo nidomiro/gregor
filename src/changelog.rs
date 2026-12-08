@@ -52,10 +52,13 @@ impl Entry {
 /// A hand-written note from a `release-note` commit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReleaseNote {
-    /// The commit's subject description.
+    /// The commit's subject description, without a trailing `(#N)`.
     pub title: String,
     /// The commit's body, Markdown, verbatim.
     pub body: Option<String>,
+    /// From a trailing `(#N)` in the subject.
+    pub pull_request: Option<u64>,
+    pub pull_request_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -97,6 +100,8 @@ pub fn build_entry(
         .map(|change| ReleaseNote {
             title: change.description.clone(),
             body: change.body.clone(),
+            pull_request: change.pull_request,
+            pull_request_url: pull_request_url(web_url.as_deref(), change.pull_request),
         })
         .collect();
     let sections = sections
@@ -142,9 +147,7 @@ fn item(change: &Change, breaking_section: bool, web_url: Option<&str>) -> Item 
         commit: change.commit.0.clone(),
         commit_url: web_url.map(|url| format!("{url}/commit/{}", change.commit)),
         pull_request: change.pull_request,
-        pull_request_url: web_url
-            .zip(change.pull_request)
-            .map(|(url, number)| format!("{url}/pull/{number}")),
+        pull_request_url: pull_request_url(web_url, change.pull_request),
     }
 }
 
@@ -244,7 +247,12 @@ fn render_entry(entry: &Entry) -> String {
     // Writing to a String cannot fail.
     let _ = writeln!(out, "## {version} ({})", entry.date);
     for note in &entry.release_notes {
-        let _ = write!(out, "\n### {}\n", escape_markdown(&note.title, &['#']));
+        let _ = writeln!(
+            out,
+            "\n### {}{}",
+            escape_markdown(&note.title, &['#']),
+            pull_request_link(note.pull_request, note.pull_request_url.as_deref())
+        );
         if let Some(body) = &note.body {
             let _ = write!(out, "\n{body}\n");
         }
@@ -268,18 +276,31 @@ fn render_item(item: &Item) -> String {
         let _ = write!(line, "**{}:** ", escape_markdown(scope, &[]));
     }
     line.push_str(&escape_markdown(&item.description, &[]));
-    if let Some(number) = item.pull_request {
-        let _ = match &item.pull_request_url {
-            Some(url) => write!(line, " ([#{number}]({url}))"),
-            None => write!(line, " (#{number})"),
-        };
-    }
+    line.push_str(&pull_request_link(
+        item.pull_request,
+        item.pull_request_url.as_deref(),
+    ));
     let short = short_hash(&item.commit);
     let _ = match &item.commit_url {
         Some(url) => writeln!(line, " ([{short}]({url}))"),
         None => writeln!(line, " ({short})"),
     };
     line
+}
+
+/// ` ([#12](…))`, or ` (#12)` without a URL, or nothing without a pull request.
+fn pull_request_link(number: Option<u64>, url: Option<&str>) -> String {
+    match (number, url) {
+        (Some(number), Some(url)) => format!(" ([#{number}]({url}))"),
+        (Some(number), None) => format!(" (#{number})"),
+        (None, _) => String::new(),
+    }
+}
+
+fn pull_request_url(web_url: Option<&str>, number: Option<u64>) -> Option<String> {
+    web_url
+        .zip(number)
+        .map(|(url, number)| format!("{url}/pull/{number}"))
 }
 
 /// Entries as a pretty-printed JSON array.
@@ -535,6 +556,39 @@ mod tests {
     }
 
     #[test]
+    fn release_note_pull_requests_are_linked_like_items() {
+        let version = version("1.1.0");
+        let release = EntryRelease {
+            version: &version,
+            tag: "v1.1.0",
+            date: jiff::civil::date(2024, 5, 1),
+            previous_tag: None,
+        };
+        let changes = [Change {
+            pull_request: Some(3),
+            body: Some("Details.".into()),
+            ..change("a1a1a1a1a1", "release-note", "New batching API")
+        }];
+        let sections = &ChangelogConfig::default().sections;
+
+        let rendered = [
+            render_markdown(&[build_entry(&release, &changes, sections, Some(&slug()))]),
+            render_markdown(&[build_entry(&release, &changes, sections, None)]),
+        ];
+
+        assert_eq!(
+            rendered,
+            [
+                "## 1.1.0 (2024-05-01)\n\n\
+                 ### New batching API ([#3](https://github.com/acme/widget/pull/3))\n\n\
+                 Details.\n"
+                    .to_owned(),
+                "## 1.1.0 (2024-05-01)\n\n### New batching API (#3)\n\nDetails.\n".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
     fn without_slug_pull_requests_are_plain_text() {
         let version = version("1.0.1");
         let release = EntryRelease {
@@ -623,7 +677,12 @@ mod tests {
                 "date": "2024-05-01",
                 "prerelease": true,
                 "compare_url": "https://github.com/acme/widget/compare/v1.1.0-beta.1...v1.1.0-beta.2",
-                "release_notes": [{ "title": "New batching API", "body": "Details." }],
+                "release_notes": [{
+                    "title": "New batching API",
+                    "body": "Details.",
+                    "pull_request": null,
+                    "pull_request_url": null
+                }],
                 "sections": [{
                     "title": "Features",
                     "items": [{
