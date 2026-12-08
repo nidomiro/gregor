@@ -15,6 +15,11 @@ pub const DEFAULT_PATH: &str = "gregor.toml";
 /// Placeholders allowed in [`FileConfig::format`].
 pub const FORMAT_PLACEHOLDERS: [&str; 6] = ["version", "major", "minor", "patch", "pre", "channel"];
 
+/// Formats allowed for `kind = "markers"`. Markers find versions by their shape, so the
+/// written text must look like a version again; extra text such as `v{major}` would
+/// grow on every release.
+pub const MARKERS_FORMATS: [&str; 3] = ["{version}", "{major}.{minor}.{patch}", "{major}.{minor}"];
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
 pub struct Config {
@@ -293,6 +298,11 @@ pub enum ConfigProblem {
     InvalidXpath { path: String, xpath: String },
     #[error("files: `{path}`: JSON pointer must start with `/`, got `{pointer}`")]
     InvalidJsonPointer { path: String, pointer: String },
+    #[error(
+        "files: `{path}`: kind `markers` needs format `{{version}}`, `{{major}}.{{minor}}.{{patch}}`, \
+         or `{{major}}.{{minor}}` so that the next release finds the version again, got `{format}`"
+    )]
+    MarkersFormat { path: String, format: String },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -475,6 +485,12 @@ impl Config {
                 problems.push(ConfigProblem::InvalidJsonPointer {
                     path,
                     pointer: pointer.clone(),
+                });
+            }
+            Locator::Markers if !MARKERS_FORMATS.contains(&file.format.as_str()) => {
+                problems.push(ConfigProblem::MarkersFormat {
+                    path,
+                    format: file.format.clone(),
                 });
             }
             Locator::Json { .. }
@@ -748,6 +764,10 @@ mod tests {
                     path: "README.md".into(),
                     placeholder: "minr".into(),
                 },
+                ConfigProblem::MarkersFormat {
+                    path: "README.md".into(),
+                    format: "{major}.{minr}".into(),
+                },
                 ConfigProblem::RegexWithoutVersionGroup {
                     path: "build.gradle.kts".into(),
                 },
@@ -767,5 +787,39 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn markers_accept_only_formats_that_look_like_a_version() {
+        let config = |format: &str| {
+            format!("[[files]]\npath = \"README.md\"\nkind = \"markers\"\nformat = \"{format}\"\n")
+        };
+        let cases = [
+            ("{version}", vec![]),
+            ("{major}.{minor}.{patch}", vec![]),
+            ("{major}.{minor}", vec![]),
+            (
+                "v{major}.{minor}",
+                vec![ConfigProblem::MarkersFormat {
+                    path: "README.md".into(),
+                    format: "v{major}.{minor}".into(),
+                }],
+            ),
+            (
+                "{major}",
+                vec![ConfigProblem::MarkersFormat {
+                    path: "README.md".into(),
+                    format: "{major}".into(),
+                }],
+            ),
+        ];
+        let results = cases
+            .clone()
+            .map(|(format, _)| match parse(&config(format)) {
+                Ok(_) => vec![],
+                Err(ConfigError::Invalid { problems, .. }) => problems,
+                Err(other) => panic!("unexpected error {other}"),
+            });
+        assert_eq!(results, cases.map(|(_, expected)| expected));
     }
 }
