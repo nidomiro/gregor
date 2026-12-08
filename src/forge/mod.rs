@@ -1,5 +1,7 @@
 //! Code hosting platforms: creating releases.
 
+pub mod github;
+
 /// A release to publish on the forge.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewRelease {

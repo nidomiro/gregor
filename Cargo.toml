@@ -13,6 +13,7 @@ anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 git-conventional = "1.1.0"
 globset = "0.4.22"
+octocrab = { version = "0.55.3", default-features = false, features = ["default-client", "follow-redirect", "rustls", "rustls-ring", "timeout"] }
 quick-xml = "0.42.0"
 regex = "1.13.2"
 semver = { version = "1.0.28", features = ["serde"] }
@@ -23,4 +24,7 @@ toml_edit = { version = "0.25.21", default-features = false, features = ["parse"
 
 [dev-dependencies]
 pretty_assertions = "1.4.1"
+serde_json = "1.0.157"
 tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["rt", "macros"] }
+wiremock = "0.6.5"
