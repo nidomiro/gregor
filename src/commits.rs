@@ -12,6 +12,21 @@ pub const RELEASE_NOTE_TYPE: &str = "release-note";
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CommitId(pub String);
 
+/// Length of abbreviated commit hashes shown to users.
+const SHORT_HASH_LEN: usize = 7;
+
+/// The first characters of a commit hash, as shown to users.
+pub fn short_hash(hash: &str) -> &str {
+    hash.get(..SHORT_HASH_LEN).unwrap_or(hash)
+}
+
+impl CommitId {
+    /// Abbreviated hash, e.g. `1a2b3c4`.
+    pub fn short(&self) -> &str {
+        short_hash(&self.0)
+    }
+}
+
 impl fmt::Display for CommitId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)

@@ -1,0 +1,608 @@
+//! Release entries (§7.1 of the plan): what one release contains, which releases
+//! `gregor changelog --all/--since` shows (§7.3), and the Markdown and JSON renderers.
+
+use std::fmt::Write as _;
+
+use jiff::civil::Date;
+use serde::Serialize;
+
+use crate::commits::{Change, RELEASE_NOTE_TYPE, short_hash};
+use crate::config::SectionConfig;
+use crate::forge::github::RepoSlug;
+use crate::release::Release;
+use crate::version::ReleaseVersion;
+
+/// The release an entry describes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryRelease<'a> {
+    pub version: &'a ReleaseVersion,
+    pub tag: &'a str,
+    pub date: Date,
+    /// Tag of the release the entry's commit range starts at (its §3.2 baseline).
+    pub previous_tag: Option<&'a str>,
+}
+
+/// One release in the changelog: release notes, then the configured sections.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Entry {
+    pub version: String,
+    pub tag: String,
+    pub date: Date,
+    pub prerelease: bool,
+    /// GitHub compare view from the previous release's tag to this one.
+    pub compare_url: Option<String>,
+    /// From `release-note` commits, oldest first.
+    pub release_notes: Vec<ReleaseNote>,
+    /// Configured sections in config order; sections without items are left out.
+    pub sections: Vec<Section>,
+}
+
+/// A hand-written note from a `release-note` commit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReleaseNote {
+    /// The commit's subject description.
+    pub title: String,
+    /// The commit's body, Markdown, verbatim.
+    pub body: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Section {
+    pub title: String,
+    pub items: Vec<Item>,
+}
+
+/// One change in a section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Item {
+    pub scope: Option<String>,
+    /// The commit description; in a breaking section the `BREAKING CHANGE` footer text
+    /// when there is one.
+    pub description: String,
+    /// Full commit hash.
+    pub commit: String,
+    pub commit_url: Option<String>,
+    pub pull_request: Option<u64>,
+    pub pull_request_url: Option<String>,
+}
+
+/// Builds the entry for `release` from the conventional changes in its range (newest
+/// first). A change goes into every section it matches: by type, and into breaking
+/// sections when it is breaking. With a GitHub `slug`, commits, pull requests, and the
+/// compare view are linked.
+pub fn build_entry(
+    release: &EntryRelease,
+    changes: &[Change],
+    sections: &[SectionConfig],
+    slug: Option<&RepoSlug>,
+) -> Entry {
+    let web_url = slug.map(RepoSlug::web_url);
+    let release_notes = changes
+        .iter()
+        .rev()
+        .filter(|change| change.kind == RELEASE_NOTE_TYPE)
+        .map(|change| ReleaseNote {
+            title: change.description.clone(),
+            body: change.body.clone(),
+        })
+        .collect();
+    let sections = sections
+        .iter()
+        .map(|section| Section {
+            title: section.title.clone(),
+            items: changes
+                .iter()
+                .filter(|change| {
+                    (section.breaking && change.breaking) || section.types.contains(&change.kind)
+                })
+                .map(|change| item(change, section.breaking, web_url.as_deref()))
+                .collect(),
+        })
+        .filter(|section| !section.items.is_empty())
+        .collect();
+    Entry {
+        version: release.version.to_string(),
+        tag: release.tag.to_owned(),
+        date: release.date,
+        prerelease: !release.version.is_stable(),
+        compare_url: web_url
+            .as_deref()
+            .zip(release.previous_tag)
+            .map(|(web_url, previous)| format!("{web_url}/compare/{previous}...{}", release.tag)),
+        release_notes,
+        sections,
+    }
+}
+
+fn item(change: &Change, breaking_section: bool, web_url: Option<&str>) -> Item {
+    let description = match &change.breaking_description {
+        Some(text) if breaking_section => text.clone(),
+        _ => change.description.clone(),
+    };
+    Item {
+        scope: change.scope.clone(),
+        description,
+        commit: change.commit.0.clone(),
+        commit_url: web_url.map(|url| format!("{url}/commit/{}", change.commit)),
+        pull_request: change.pull_request,
+        pull_request_url: web_url
+            .zip(change.pull_request)
+            .map(|(url, number)| format!("{url}/pull/{number}")),
+    }
+}
+
+/// The releases `gregor changelog --all` (`since = None`) or `--since` shows, highest
+/// version first: every reachable release above `since`, except pre-releases
+/// `X.Y.Z-*` whose stable `X.Y.Z` is reachable (collapse, §7.3).
+pub fn select<'a>(releases: &'a [Release], since: Option<&ReleaseVersion>) -> Vec<&'a Release> {
+    let reachable = || releases.iter().filter(|release| release.reachable);
+    let mut selected: Vec<&Release> = reachable()
+        .filter(|release| since.is_none_or(|since| release.version > *since))
+        .filter(|release| {
+            release.version.is_stable()
+                || !reachable().any(|stable| {
+                    stable.version.is_stable() && stable.version.base() == release.version.base()
+                })
+        })
+        .collect();
+    selected.sort_by(|a, b| b.version.cmp(&a.version));
+    selected
+}
+
+/// Markdown entries separated by blank lines. Each entry: a `##` heading with version
+/// and date, release notes as `###` headings with their body, then one `###` heading
+/// per section with a bullet list.
+pub fn render_markdown(entries: &[Entry]) -> String {
+    entries
+        .iter()
+        .map(render_entry)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn render_entry(entry: &Entry) -> String {
+    let mut out = String::new();
+    let version = match &entry.compare_url {
+        Some(url) => format!("[{}]({url})", entry.version),
+        None => entry.version.clone(),
+    };
+    // Writing to a String cannot fail.
+    let _ = writeln!(out, "## {version} ({})", entry.date);
+    for note in &entry.release_notes {
+        let _ = write!(out, "\n### {}\n", note.title);
+        if let Some(body) = &note.body {
+            let _ = write!(out, "\n{body}\n");
+        }
+    }
+    for section in &entry.sections {
+        let _ = write!(out, "\n### {}\n\n", section.title);
+        for item in &section.items {
+            out.push_str(&render_item(item));
+        }
+    }
+    if entry.release_notes.is_empty() && entry.sections.is_empty() {
+        out.push_str("\nNo notable changes.\n");
+    }
+    out
+}
+
+/// `* **scope:** description ([#12](…)) ([abc1234](…))`
+fn render_item(item: &Item) -> String {
+    let mut line = String::from("* ");
+    if let Some(scope) = &item.scope {
+        let _ = write!(line, "**{scope}:** ");
+    }
+    line.push_str(&item.description);
+    if let Some(number) = item.pull_request {
+        let _ = match &item.pull_request_url {
+            Some(url) => write!(line, " ([#{number}]({url}))"),
+            None => write!(line, " (#{number})"),
+        };
+    }
+    let short = short_hash(&item.commit);
+    let _ = match &item.commit_url {
+        Some(url) => writeln!(line, " ([{short}]({url}))"),
+        None => writeln!(line, " ({short})"),
+    };
+    line
+}
+
+/// Entries as a pretty-printed JSON array.
+pub fn render_json(entries: &[Entry]) -> Result<String, serde_json::Error> {
+    serde_json::to_string_pretty(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+    use crate::commits::CommitId;
+    use crate::config::ChangelogConfig;
+    use crate::release::TagTemplate;
+    use crate::version::Channels;
+
+    fn version(s: &str) -> ReleaseVersion {
+        let channels = Channels::new(vec!["alpha".into(), "beta".into(), "rc".into()]);
+        ReleaseVersion::parse(&semver::Version::parse(s).unwrap(), &channels).unwrap()
+    }
+
+    fn change(id: &str, kind: &str, description: &str) -> Change {
+        Change {
+            commit: CommitId(id.into()),
+            kind: kind.into(),
+            scope: None,
+            description: description.into(),
+            body: None,
+            breaking: false,
+            breaking_description: None,
+            pull_request: None,
+            release_as: None,
+            invalid_release_as: None,
+        }
+    }
+
+    fn slug() -> RepoSlug {
+        RepoSlug {
+            owner: "acme".into(),
+            name: "widget".into(),
+        }
+    }
+
+    #[test]
+    fn builds_sections_in_config_order_and_skips_unlisted_types() {
+        let version = version("1.1.0");
+        let release = EntryRelease {
+            version: &version,
+            tag: "v1.1.0",
+            date: jiff::civil::date(2024, 5, 1),
+            previous_tag: Some("v1.0.0"),
+        };
+        let changes = [
+            change("c3c3c3c3c3", "fix", "handle empty input"),
+            change("c2c2c2c2c2", "chore", "update CI"),
+            change("c1c1c1c1c1", "feat", "add batching"),
+        ];
+
+        let entry = build_entry(
+            &release,
+            &changes,
+            &ChangelogConfig::default().sections,
+            None,
+        );
+
+        assert_eq!(
+            entry,
+            Entry {
+                version: "1.1.0".into(),
+                tag: "v1.1.0".into(),
+                date: jiff::civil::date(2024, 5, 1),
+                prerelease: false,
+                compare_url: None,
+                release_notes: vec![],
+                sections: vec![
+                    Section {
+                        title: "Features".into(),
+                        items: vec![Item {
+                            scope: None,
+                            description: "add batching".into(),
+                            commit: "c1c1c1c1c1".into(),
+                            commit_url: None,
+                            pull_request: None,
+                            pull_request_url: None,
+                        }],
+                    },
+                    Section {
+                        title: "Bug Fixes".into(),
+                        items: vec![Item {
+                            scope: None,
+                            description: "handle empty input".into(),
+                            commit: "c3c3c3c3c3".into(),
+                            commit_url: None,
+                            pull_request: None,
+                            pull_request_url: None,
+                        }],
+                    },
+                ],
+            }
+        );
+    }
+
+    #[test]
+    fn breaking_changes_appear_in_the_breaking_section_with_their_footer_text() {
+        let version = version("2.0.0-rc.1");
+        let release = EntryRelease {
+            version: &version,
+            tag: "v2.0.0-rc.1",
+            date: jiff::civil::date(2024, 5, 1),
+            previous_tag: None,
+        };
+        let changes = [
+            Change {
+                breaking: true,
+                breaking_description: Some("`load` now returns a Result".into()),
+                scope: Some("api".into()),
+                ..change("b2b2b2b2b2", "feat", "make load fallible")
+            },
+            Change {
+                breaking: true,
+                ..change("b1b1b1b1b1", "refactor", "drop Java 8")
+            },
+        ];
+
+        let entry = build_entry(
+            &release,
+            &changes,
+            &ChangelogConfig::default().sections,
+            None,
+        );
+
+        let rendered = render_markdown(&[entry]);
+        assert_eq!(
+            rendered,
+            "## 2.0.0-rc.1 (2024-05-01)\n\
+             \n\
+             ### ⚠ Breaking Changes\n\
+             \n\
+             * **api:** `load` now returns a Result (b2b2b2b)\n\
+             * drop Java 8 (b1b1b1b)\n\
+             \n\
+             ### Features\n\
+             \n\
+             * **api:** make load fallible (b2b2b2b)\n"
+        );
+    }
+
+    #[test]
+    fn release_notes_come_first_oldest_first_with_verbatim_body() {
+        let version = version("1.1.0");
+        let release = EntryRelease {
+            version: &version,
+            tag: "v1.1.0",
+            date: jiff::civil::date(2024, 5, 1),
+            previous_tag: Some("v1.0.0"),
+        };
+        let changes = [
+            change("a3a3a3a3a3", "release-note", "Second note"),
+            change("a2a2a2a2a2", "feat", "add batching"),
+            Change {
+                body: Some("Batch loads with:\n\n```kotlin\nloader.loadMany(keys)\n```".into()),
+                ..change("a1a1a1a1a1", "release-note", "New batching API")
+            },
+        ];
+
+        let entry = build_entry(
+            &release,
+            &changes,
+            &ChangelogConfig::default().sections,
+            None,
+        );
+
+        insta::assert_snapshot!(render_markdown(&[entry]), @r"
+        ## 1.1.0 (2024-05-01)
+
+        ### New batching API
+
+        Batch loads with:
+
+        ```kotlin
+        loader.loadMany(keys)
+        ```
+
+        ### Second note
+
+        ### Features
+
+        * add batching (a2a2a2a)
+        ");
+    }
+
+    #[test]
+    fn github_slug_links_compare_view_commits_and_pull_requests() {
+        let version = version("1.1.0");
+        let release = EntryRelease {
+            version: &version,
+            tag: "v1.1.0",
+            date: jiff::civil::date(2024, 5, 1),
+            previous_tag: Some("v1.0.0"),
+        };
+        let changes = [
+            Change {
+                scope: Some("core".into()),
+                pull_request: Some(42),
+                ..change("f00dfeed00", "feat", "add batching")
+            },
+            change("deadbeef00", "fix", "handle empty input"),
+        ];
+
+        let entry = build_entry(
+            &release,
+            &changes,
+            &ChangelogConfig::default().sections,
+            Some(&slug()),
+        );
+
+        insta::assert_snapshot!(render_markdown(&[entry]), @r"
+        ## [1.1.0](https://github.com/acme/widget/compare/v1.0.0...v1.1.0) (2024-05-01)
+
+        ### Features
+
+        * **core:** add batching ([#42](https://github.com/acme/widget/pull/42)) ([f00dfee](https://github.com/acme/widget/commit/f00dfeed00))
+
+        ### Bug Fixes
+
+        * handle empty input ([deadbee](https://github.com/acme/widget/commit/deadbeef00))
+        ");
+    }
+
+    #[test]
+    fn without_slug_pull_requests_are_plain_text() {
+        let version = version("1.0.1");
+        let release = EntryRelease {
+            version: &version,
+            tag: "v1.0.1",
+            date: jiff::civil::date(2024, 5, 1),
+            previous_tag: Some("v1.0.0"),
+        };
+        let changes = [Change {
+            pull_request: Some(7),
+            ..change("0123456789", "fix", "handle empty input")
+        }];
+
+        let entry = build_entry(
+            &release,
+            &changes,
+            &ChangelogConfig::default().sections,
+            None,
+        );
+
+        assert_eq!(
+            render_markdown(&[entry]),
+            "## 1.0.1 (2024-05-01)\n\n### Bug Fixes\n\n* handle empty input (#7) (0123456)\n"
+        );
+    }
+
+    #[test]
+    fn entry_without_notable_changes_says_so() {
+        let version = version("1.1.0");
+        let release = EntryRelease {
+            version: &version,
+            tag: "v1.1.0",
+            date: jiff::civil::date(2024, 5, 1),
+            previous_tag: None,
+        };
+        let changes = [change("0123456789", "docs", "fix typo")];
+
+        let entry = build_entry(
+            &release,
+            &changes,
+            &ChangelogConfig::default().sections,
+            None,
+        );
+
+        assert_eq!(
+            render_markdown(&[entry]),
+            "## 1.1.0 (2024-05-01)\n\nNo notable changes.\n"
+        );
+    }
+
+    #[test]
+    fn json_shape() {
+        let version = version("1.1.0-beta.2");
+        let release = EntryRelease {
+            version: &version,
+            tag: "v1.1.0-beta.2",
+            date: jiff::civil::date(2024, 5, 1),
+            previous_tag: Some("v1.1.0-beta.1"),
+        };
+        let changes = [
+            Change {
+                pull_request: Some(42),
+                scope: Some("core".into()),
+                ..change("f00dfeed00", "feat", "add batching")
+            },
+            Change {
+                body: Some("Details.".into()),
+                ..change("a1a1a1a1a1", "release-note", "New batching API")
+            },
+        ];
+
+        let entry = build_entry(
+            &release,
+            &changes,
+            &ChangelogConfig::default().sections,
+            Some(&slug()),
+        );
+
+        let json: serde_json::Value =
+            serde_json::from_str(&render_json(&[entry]).unwrap()).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!([{
+                "version": "1.1.0-beta.2",
+                "tag": "v1.1.0-beta.2",
+                "date": "2024-05-01",
+                "prerelease": true,
+                "compare_url": "https://github.com/acme/widget/compare/v1.1.0-beta.1...v1.1.0-beta.2",
+                "release_notes": [{ "title": "New batching API", "body": "Details." }],
+                "sections": [{
+                    "title": "Features",
+                    "items": [{
+                        "scope": "core",
+                        "description": "add batching",
+                        "commit": "f00dfeed00",
+                        "commit_url": "https://github.com/acme/widget/commit/f00dfeed00",
+                        "pull_request": 42,
+                        "pull_request_url": "https://github.com/acme/widget/pull/42"
+                    }]
+                }]
+            }])
+        );
+    }
+
+    fn release(tag: &str, reachable: bool) -> Release {
+        let channels = Channels::new(vec!["alpha".into(), "beta".into(), "rc".into()]);
+        Release {
+            tag: tag.into(),
+            version: TagTemplate::new("v{version}")
+                .unwrap()
+                .parse(tag, &channels)
+                .unwrap(),
+            commit: CommitId(format!("commit-of-{tag}")),
+            reachable,
+        }
+    }
+
+    fn tags(selected: Vec<&Release>) -> Vec<&str> {
+        selected.into_iter().map(|r| r.tag.as_str()).collect()
+    }
+
+    #[test]
+    fn select_collapses_pre_releases_of_reachable_stable_versions() {
+        let releases = [
+            release("v1.0.0", true),
+            release("v1.1.0-beta.1", true),
+            release("v1.1.0-beta.2", true),
+            release("v1.1.0-rc.1", true),
+            release("v1.1.0", true),
+            release("v1.2.0-alpha.1", true),
+            release("v1.0.1", false),
+        ];
+
+        assert_eq!(
+            tags(select(&releases, None)),
+            ["v1.2.0-alpha.1", "v1.1.0", "v1.0.0"]
+        );
+    }
+
+    #[test]
+    fn select_keeps_pre_releases_when_the_stable_version_is_not_reachable() {
+        let releases = [
+            release("v1.0.0", true),
+            release("v1.1.0-beta.1", true),
+            release("v1.1.0-rc.1", true),
+            release("v1.1.0", false),
+        ];
+
+        assert_eq!(
+            tags(select(&releases, None)),
+            ["v1.1.0-rc.1", "v1.1.0-beta.1", "v1.0.0"]
+        );
+    }
+
+    #[test]
+    fn select_since_keeps_only_newer_releases() {
+        let releases = [
+            release("v0.9.0", true),
+            release("v1.0.0", true),
+            release("v1.1.0-beta.1", true),
+            release("v1.1.0", true),
+            release("v1.2.0-rc.1", true),
+        ];
+
+        assert_eq!(
+            tags(select(&releases, Some(&version("1.0.0")))),
+            ["v1.2.0-rc.1", "v1.1.0"]
+        );
+    }
+}

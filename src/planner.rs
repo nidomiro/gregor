@@ -1,6 +1,8 @@
 //! Next-version computation (§3.3 of the plan): a pure function from releases, commits,
 //! config, and the release request to a release plan. No git, no IO.
 
+use std::fmt;
+
 use crate::commits::{Change, CommitId, ParsedCommit, RELEASE_NOTE_TYPE, RawCommit, parse_commit};
 use crate::config::Config;
 use crate::release::Release;
@@ -87,6 +89,25 @@ pub enum PlanWarning {
     /// A `Release-As` footer since the baseline that is not a plain `major.minor.patch`
     /// version; the footer is ignored, the commit still counts.
     InvalidReleaseAs { commit: CommitId, value: String },
+}
+
+impl fmt::Display for PlanWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PlanWarning::NonConventional { commit, subject } => write!(
+                f,
+                "commit {} is not a Conventional Commit and is left out of version and \
+                 changelog: {subject}",
+                commit.short()
+            ),
+            PlanWarning::InvalidReleaseAs { commit, value } => write!(
+                f,
+                "commit {}: ignoring `Release-As: {value}`, which is not a plain \
+                 `major.minor.patch` version",
+                commit.short()
+            ),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
