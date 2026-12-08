@@ -1,0 +1,125 @@
+# Example release workflow for a repository released with gregor.
+# Copy it to .github/workflows/release.yml and adapt the marked places.
+#
+# Run it from the Actions tab ("Run workflow"), on `main` or a `hotfix/*` branch:
+#   1. plan:    computes the release and shows it in the job summary. Nothing to
+#               release → the other jobs are skipped and nobody is asked to approve.
+#   2. release: waits for approval (environment `release`), then commits the version
+#               files, tags, pushes atomically, and creates the GitHub Release. It
+#               aborts unless the branch is still at the planned commit and the version
+#               is still the planned one.
+#   3. publish: builds and publishes the release, only if one was created.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Release channel
+        type: choice
+        # `stable` plus the pre-release channels of your gregor.toml.
+        options: [stable, rc, beta, alpha]
+        default: stable
+
+permissions: {}
+
+# One release per branch at a time; a second run waits instead of racing the first.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    # Must match `release.branches` in gregor.toml.
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/hotfix/')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      release_planned: ${{ steps.plan.outputs.release_planned }}
+      version: ${{ steps.plan.outputs.version }}
+      sha: ${{ steps.plan.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # gregor needs the full history and all tags
+          persist-credentials: false
+      - id: plan
+        uses: nidomiro/gregor@v0
+        with:
+          command: plan
+          channel: ${{ inputs.channel }}
+
+  release:
+    needs: plan
+    if: needs.plan.outputs.release_planned == 'true'
+    runs-on: ubuntu-latest
+    # Add required reviewers to this environment: the job waits for their approval.
+    environment: release
+    permissions:
+      contents: write # create the GitHub Release (and push, if the push uses GITHUB_TOKEN)
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      version: ${{ steps.release.outputs.version }}
+      tag: ${{ steps.release.outputs.tag }}
+      prerelease: ${{ steps.release.outputs.prerelease }}
+    steps:
+      # Check out the branch, not the planned sha: gregor commits onto the branch and
+      # refuses a detached HEAD. `expect-sha` below ties the job to the approved commit.
+      #
+      # Pushing to a protected branch needs an identity on the ruleset's bypass list.
+      # GITHUB_TOKEN cannot be added there, so use one of:
+      #   - a deploy key with write access (bypass list → "Deploy keys"), as below. Store
+      #     its private key as a secret of the `release` environment, so that only
+      #     approved runs can read it;
+      #   - a GitHub App on the bypass list: create a token with
+      #     actions/create-github-app-token@v3 (client-id, private-key) and pass it as
+      #     `token` to actions/checkout and to gregor.
+      # Without branch protection, drop `ssh-key`: the push then uses GITHUB_TOKEN.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+          ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
+      - name: Configure the git identity of the release commit and tag
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - id: release
+        uses: nidomiro/gregor@v0
+        with:
+          command: release
+          channel: ${{ inputs.channel }}
+          expect-version: ${{ needs.plan.outputs.version }}
+          expect-sha: ${{ needs.plan.outputs.sha }}
+
+  publish:
+    needs: release
+    # `false` when there was nothing to do, e.g. a rerun of an already published release.
+    if: needs.release.outputs.release_created == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release.outputs.tag }}
+          persist-credentials: false
+      # Placeholder: replace with your build and publish steps. This one assumes the
+      # com.vanniktech.maven.publish Gradle plugin.
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: gradle/actions/setup-gradle@v6
+      - name: Publish to Maven Central
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+          PRERELEASE: ${{ needs.release.outputs.prerelease }}
+          ORG_GRADLE_PROJECT_mavenCentralUsername: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
+          ORG_GRADLE_PROJECT_mavenCentralPassword: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
+          ORG_GRADLE_PROJECT_signingInMemoryKey: ${{ secrets.SIGNING_KEY }}
+          ORG_GRADLE_PROJECT_signingInMemoryKeyPassword: ${{ secrets.SIGNING_KEY_PASSWORD }}
+        run: |
+          echo "Publishing $VERSION (pre-release: $PRERELEASE)"
+          ./gradlew publishAndReleaseToMavenCentral

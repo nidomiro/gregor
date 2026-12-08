@@ -1,0 +1,188 @@
+name: gregor
+description: >-
+  Version and release from Conventional Commits: plan the next release, release it
+  (commit, tag, push, GitHub Release), or print release notes.
+author: Niclas Roßberger
+branding:
+  icon: tag
+  color: green
+
+inputs:
+  command:
+    description: "gregor command to run: `plan`, `release`, or `changelog`."
+    required: true
+  channel:
+    description: >-
+      `stable` or a configured pre-release channel. Empty means `stable` for `plan` and
+      `release`, and gregor's default for `changelog` (where `--channel` conflicts with
+      `--all`/`--since` in `args`).
+    required: false
+    default: ""
+  release-as:
+    description: "Release exactly this `major.minor.patch` version (`plan`, `release`)."
+    required: false
+    default: ""
+  expect-version:
+    description: >-
+      `release` only: abort before writing anything unless the release gets this
+      version. Pass the `version` output of the plan job.
+    required: false
+    default: ""
+  expect-sha:
+    description: >-
+      `release` only: abort before writing anything unless HEAD is this commit. Pass
+      the `sha` output of the plan job.
+    required: false
+    default: ""
+  fail-if-empty:
+    description: "`true`: exit with code 1 when there is nothing to release (`plan`, `release`)."
+    required: false
+    default: "false"
+  args:
+    description: >-
+      Extra arguments appended to the gregor command, split at whitespace (no quoting),
+      e.g. `--config ci/gregor.toml --verbose` or `--all`.
+    required: false
+    default: ""
+  version:
+    description: >-
+      gregor version to install (`1.2.3`, a prefix like `1.2`, or `latest`). Defaults to
+      the version this action was released with.
+    required: false
+    default: "0.1.0" # gregor:version
+  token:
+    description: >-
+      GitHub API token, passed to gregor as `GITHUB_TOKEN`. `release` creates the GitHub
+      Release with it (needs `contents: write`); `plan` uses it to check whether a tagged
+      release is already published.
+    required: false
+    default: ${{ github.token }}
+  working-directory:
+    description: Directory inside the repository to run gregor in.
+    required: false
+    default: "."
+
+outputs:
+  release_planned:
+    description: "`plan`: `true` when a release is planned."
+    value: ${{ steps.gregor.outputs.release_planned }}
+  release_created:
+    description: "`release`: `true` when this run created the GitHub Release."
+    value: ${{ steps.gregor.outputs.release_created }}
+  version:
+    description: Version of the planned or created release, e.g. `1.2.0-rc.1`.
+    value: ${{ steps.gregor.outputs.version }}
+  tag:
+    description: Tag of the planned or created release, e.g. `v1.2.0-rc.1`.
+    value: ${{ steps.gregor.outputs.tag }}
+  channel:
+    description: "`release`: channel of the release, e.g. `rc` or `stable`."
+    value: ${{ steps.gregor.outputs.channel }}
+  prerelease:
+    description: "`release`: `true` for a pre-release channel."
+    value: ${{ steps.gregor.outputs.prerelease }}
+  sha:
+    description: >-
+      `plan`: the commit the release job must find at HEAD. `release`: the tagged
+      commit.
+    value: ${{ steps.gregor.outputs.sha }}
+
+runs:
+  using: composite
+  steps:
+    - name: Select gregor version
+      id: tool
+      shell: bash
+      env:
+        GREGOR_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        if [[ ! $GREGOR_VERSION =~ ^(latest|[0-9]+(\.[0-9]+){0,2}(-[0-9A-Za-z.-]+)?)$ ]]; then
+          echo "::error::version must be \`latest\` or a version like \`1.2.3\`, got \`$GREGOR_VERSION\`"
+          exit 1
+        fi
+        # An empty directory, so that mise ignores the repository's own mise config.
+        dir="$RUNNER_TEMP/gregor-action"
+        mkdir -p "$dir"
+        {
+          echo "spec=github:nidomiro/gregor@$GREGOR_VERSION"
+          echo "dir=$dir"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Install gregor
+      uses: jdx/mise-action@v5
+      with:
+        working_directory: ${{ steps.tool.outputs.dir }}
+        install_args: ${{ steps.tool.outputs.spec }}
+
+    - name: Locate gregor
+      id: bin
+      shell: bash
+      env:
+        GREGOR_TOOL: ${{ steps.tool.outputs.spec }}
+        GREGOR_TOOL_DIR: ${{ steps.tool.outputs.dir }}
+        # Resolve against what was just installed, without asking GitHub again.
+        MISE_OFFLINE: "1"
+      run: |
+        set -euo pipefail
+        bin=$(mise --cd "$GREGOR_TOOL_DIR" which --tool "$GREGOR_TOOL" gregor)
+        if [[ $RUNNER_OS == Windows ]]; then
+          bin=$(cygpath --unix "$bin")
+          cygpath --windows "$(dirname "$bin")" >> "$GITHUB_PATH"
+        else
+          dirname "$bin" >> "$GITHUB_PATH"
+        fi
+        echo "path=$bin" >> "$GITHUB_OUTPUT"
+
+    - name: Run gregor ${{ inputs.command }}
+      id: gregor
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        GITHUB_TOKEN: ${{ inputs.token }}
+        GREGOR_BIN: ${{ steps.bin.outputs.path }}
+        GREGOR_COMMAND: ${{ inputs.command }}
+        GREGOR_CHANNEL: ${{ inputs.channel }}
+        GREGOR_RELEASE_AS: ${{ inputs.release-as }}
+        GREGOR_EXPECT_VERSION: ${{ inputs.expect-version }}
+        GREGOR_EXPECT_SHA: ${{ inputs.expect-sha }}
+        GREGOR_FAIL_IF_EMPTY: ${{ inputs.fail-if-empty }}
+        GREGOR_ARGS: ${{ inputs.args }}
+      run: |
+        set -euo pipefail
+        case $GREGOR_COMMAND in
+          plan | release | changelog) ;;
+          *)
+            echo "::error::command must be \`plan\`, \`release\`, or \`changelog\`, got \`$GREGOR_COMMAND\`"
+            exit 1
+            ;;
+        esac
+        args=("$GREGOR_COMMAND")
+        if [[ -n $GREGOR_CHANNEL ]]; then
+          args+=(--channel "$GREGOR_CHANNEL")
+        elif [[ $GREGOR_COMMAND == release ]]; then
+          args+=(--channel stable)
+        fi
+        if [[ -n $GREGOR_RELEASE_AS ]]; then
+          args+=(--release-as "$GREGOR_RELEASE_AS")
+        fi
+        if [[ -n $GREGOR_EXPECT_VERSION ]]; then
+          args+=(--expect-version "$GREGOR_EXPECT_VERSION")
+        fi
+        if [[ -n $GREGOR_EXPECT_SHA ]]; then
+          args+=(--expect-sha "$GREGOR_EXPECT_SHA")
+        fi
+        case $GREGOR_FAIL_IF_EMPTY in
+          true) args+=(--fail-if-empty) ;;
+          false | "") ;;
+          *)
+            echo "::error::fail-if-empty must be \`true\` or \`false\`, got \`$GREGOR_FAIL_IF_EMPTY\`"
+            exit 1
+            ;;
+        esac
+        if [[ -n $GREGOR_ARGS ]]; then
+          # Word splitting only: no globbing, no quote or variable expansion.
+          read -r -d '' -a extra <<< "$GREGOR_ARGS" || true
+          args+=(${extra[@]+"${extra[@]}"})
+        fi
+        "$GREGOR_BIN" "${args[@]}"
