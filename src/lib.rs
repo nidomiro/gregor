@@ -5,6 +5,7 @@ pub mod commits;
 pub mod config;
 pub mod forge;
 pub mod git;
+pub mod planner;
 pub mod release;
 pub mod updaters;
 pub mod version;
