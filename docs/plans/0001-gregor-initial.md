@@ -530,16 +530,57 @@ Decisions:
 
 ## 11. Distribution
 
-- Prebuilt binaries attached to gregor's own GitHub Releases, one archive per target
-  (`x86_64`/`aarch64` × Linux (musl)/macOS, `x86_64` Windows). Asset names follow
-  `gregor-<target-triple>.tar.gz` (`.zip` on Windows) with a single `gregor` binary
-  inside. That is the layout mise's `github:` backend detects automatically.
+- **Release assets**: every gregor GitHub Release carries one archive per target,
+  `gregor-<target-triple>.tar.gz` (Windows: `gregor-x86_64-pc-windows-msvc.zip`) with
+  the single binary `gregor` (`gregor.exe`) at the archive root, plus
+  `<archive>.sha256` (`sha256sum` format). Targets: `x86_64-unknown-linux-musl`,
+  `aarch64-unknown-linux-musl`, `x86_64-apple-darwin`, `aarch64-apple-darwin`,
+  `x86_64-pc-windows-msvc`. That is the layout mise's `github:` backend detects.
 - **mise**: `mise use github:nidomiro/gregor` works from the first release with no extra
   effort. Registering an alias in the mise registry (`mise use gregor`) comes later.
-- **GitHub Action** `nidomiro/gregor`: composite action that installs the pinned binary
-  via mise, with `command: plan | release` and the §8.4 outputs as action outputs. The
-  README ships a ready-made two-job workflow (plan → environment approval → release),
-  including the hotfix branch trigger.
+- **GitHub Action** `nidomiro/gregor` (`action.yml` at the repo root, `uses:
+  nidomiro/gregor@v0`): composite action that installs `github:nidomiro/gregor@<version>`
+  via `jdx/mise-action` and runs `command: plan | release | changelog`, with the §8.4
+  outputs as action outputs. The `version` input defaults to the release the action
+  was tagged with (a `gregor:version` marker, §6). The README ships a ready-made
+  two-job workflow (plan → environment approval → release), including the hotfix
+  branch trigger.
+- **Major tag**: `v<major>` (e.g. `v0`) points to the newest stable release of that
+  major, so `@v0` follows it. Pre-releases and hotfixes of an older line never move it.
+  gregor ignores such floating tags (`v<major>`, `v<major>.<minor>`) silently instead
+  of warning about them as invalid versions.
+
+### 11.1 gregor releases itself
+
+`gregor.toml` in gregor's repo: channels alpha/beta/rc, `initial-version = "0.1.0"`,
+branches `main` and `hotfix/*` (`max-bump = "patch"`). Files: `Cargo.toml`
+`package.version` (toml), gregor's own package entry in `Cargo.lock` (regex, so
+`cargo build --locked` keeps working after the release commit), `action.yml`
+(markers, all channels), and `README.md` (markers, stable only).
+
+`.github/workflows/release.yml`, `workflow_dispatch` with `channel` (alpha, beta, rc,
+stable) and optional `release-as`. Every job builds gregor **from source** at the
+checked-out commit, so the workflow never depends on a published binary:
+
+1. `plan` (`contents: read`): checks out the branch (`fetch-depth: 0`), builds
+   gregor, runs `gregor plan`; the job summary is gregor's preview. Outputs
+   `release_planned`, `version`, `sha`.
+2. `release` (`environment: release` with required reviewers, `contents: write`):
+   checks out the branch, builds, runs `gregor release --expect-version
+   --expect-sha` as GitHub Actions bot. Pushes with the deploy key from secret
+   `RELEASE_DEPLOY_KEY` when set (needed once `main` is protected, §8.5), else with
+   `GITHUB_TOKEN`.
+3. `build` (`contents: write`), when `release_created`: matrix over the five targets
+   on native runners (`ubuntu-24.04` / `ubuntu-24.04-arm` with `musl-tools`, macOS
+   with `x86_64-apple-darwin` cross-compiled on Apple silicon, Windows), checks out
+   the tag, `cargo build --release --locked --target <triple>` without restored
+   caches, checks `gregor --version` against the release (native targets), packages,
+   and uploads with `gh release upload --clobber` (reruns replace assets).
+4. `major-tag` (`contents: write`), after all builds of a stable release: force-moves
+   `v<major>` to the release tag if it is the newest stable `v<major>.*`.
+
+Everything runs in this one workflow, so pushes made with `GITHUB_TOKEN` not
+triggering other workflows doesn't matter (§8.4).
 
 ## 12. Phases
 
@@ -562,9 +603,11 @@ Decisions:
    Tests: a local bare repo as `origin` (incl. a rejected push), `wiremock` for the
    GitHub API, plus one manual end-to-end run on `nidomiro/gregor-sandbox` with branch
    protection and an approval environment.
-6. **Distribution + dogfooding**: release binaries (§11), GitHub Action, gregor
-   releases itself, migration of KDataLoader (existing tags `v0.6.0`, `v0.6.0-alpha.N`
-   already match `v{version}`; squash message already "PR title and description";
-   hotfix fixes reach `main` by cherry-pick, so merge commits stay disabled, §8.6).
+6. **Distribution + dogfooding**: done for gregor itself (§11): release assets, the
+   composite GitHub Action, the major tag, and the self-release workflow with
+   `gregor.toml`. Open: migration of KDataLoader (existing tags `v0.6.0`,
+   `v0.6.0-alpha.N` already match `v{version}`; squash message already "PR title and
+   description"; hotfix fixes reach `main` by cherry-pick, so merge commits stay
+   disabled, §8.6).
 7. **Later**: monorepo/multi-package, other forges, custom changelog templates.
 

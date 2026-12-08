@@ -1,0 +1,204 @@
+# gregor releases itself with gregor built from this commit (plan doc §8, §11).
+#
+# Setup on GitHub:
+# - Environment `release` with required reviewers: the `release` job waits for approval
+#   after `plan` has written the preview to its job summary.
+# - Optional secret `RELEASE_DEPLOY_KEY`: private key of a deploy key with write access
+#   that is on the bypass list of the branch/tag rulesets. Without it, `release` and
+#   `major-tag` push with GITHUB_TOKEN, which only works while `main` is unprotected.
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      channel:
+        description: Release channel
+        type: choice
+        options: [alpha, beta, rc, stable]
+        default: stable
+      release-as:
+        description: Release exactly this major.minor.patch version (optional)
+        type: string
+        default: ""
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      release_planned: ${{ steps.plan.outputs.release_planned }}
+      version: ${{ steps.plan.outputs.version }}
+      sha: ${{ steps.plan.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: rust
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - id: plan
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ inputs.channel }}
+          RELEASE_AS: ${{ inputs.release-as }}
+        run: target/release/gregor plan --channel "$CHANNEL" ${RELEASE_AS:+--release-as "$RELEASE_AS"}
+
+  release:
+    needs: plan
+    if: needs.plan.outputs.release_planned == 'true'
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      version: ${{ steps.release.outputs.version }}
+      tag: ${{ steps.release.outputs.tag }}
+      prerelease: ${{ steps.release.outputs.prerelease }}
+    steps:
+      # The branch, not the planned sha: gregor commits onto it and refuses a detached
+      # HEAD. `--expect-sha` ties the release to the approved commit.
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.ref_name }}
+          fetch-depth: 0
+          # Empty secret → checkout falls back to GITHUB_TOKEN.
+          ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: rust
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked
+      - run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - id: release
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ inputs.channel }}
+          RELEASE_AS: ${{ inputs.release-as }}
+          EXPECT_VERSION: ${{ needs.plan.outputs.version }}
+          EXPECT_SHA: ${{ needs.plan.outputs.sha }}
+        run: >-
+          target/release/gregor release
+          --channel "$CHANNEL"
+          --expect-version "$EXPECT_VERSION"
+          --expect-sha "$EXPECT_SHA"
+          ${RELEASE_AS:+--release-as "$RELEASE_AS"}
+
+  build:
+    needs: release
+    if: needs.release.outputs.release_created == 'true'
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+          - target: aarch64-apple-darwin
+            runner: macos-latest
+          # Cross-compiled on Apple silicon; Intel runners are being retired.
+          - target: x86_64-apple-darwin
+            runner: macos-latest
+            cross: true
+          - target: x86_64-pc-windows-msvc
+            runner: windows-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      TARGET: ${{ matrix.target }}
+      TAG: ${{ needs.release.outputs.tag }}
+      VERSION: ${{ needs.release.outputs.version }}
+      # C dependencies (ring) of the musl targets.
+      CC_x86_64_unknown_linux_musl: musl-gcc
+      CC_aarch64_unknown_linux_musl: musl-gcc
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ needs.release.outputs.tag }}
+          persist-credentials: false
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install --yes musl-tools
+      # Release assets are built without restored caches.
+      - uses: jdx/mise-action@v5
+        with:
+          install_args: rust
+          cache: false
+      - run: rustup target add "$TARGET"
+      - run: cargo build --release --locked --target "$TARGET"
+      - if: ${{ !matrix.cross }}
+        run: |
+          actual="$("target/$TARGET/release/gregor" --version)"
+          if [ "$actual" != "gregor $VERSION" ]; then
+            echo "::error::built binary reports '$actual', expected 'gregor $VERSION'"
+            exit 1
+          fi
+      - id: package
+        run: |
+          mkdir dist
+          cd "target/$TARGET/release"
+          if [ "$RUNNER_OS" = Windows ]; then
+            archive="gregor-$TARGET.zip"
+            7z a -tzip "$GITHUB_WORKSPACE/dist/$archive" gregor.exe
+          else
+            archive="gregor-$TARGET.tar.gz"
+            tar -czf "$GITHUB_WORKSPACE/dist/$archive" gregor
+          fi
+          cd "$GITHUB_WORKSPACE/dist"
+          if command -v sha256sum >/dev/null; then
+            sha256sum "$archive" > "$archive.sha256"
+          else
+            shasum -a 256 "$archive" > "$archive.sha256"
+          fi
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          ARCHIVE: ${{ steps.package.outputs.archive }}
+        run: gh release upload "$TAG" "dist/$ARCHIVE" "dist/$ARCHIVE.sha256" --clobber --repo "$GITHUB_REPOSITORY"
+
+  # `uses: nidomiro/gregor@v0`: move the major tag to the newest stable release of
+  # that major, once all assets are uploaded. Pre-releases and hotfixes of an older
+  # minor line leave it alone.
+  major-tag:
+    needs: [release, build]
+    if: needs.release.outputs.prerelease == 'false'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.release.outputs.tag }}
+      VERSION: ${{ needs.release.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ needs.release.outputs.tag }}
+          ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
+      - run: |
+          major_tag="v${VERSION%%.*}"
+          newest="$(git ls-remote --tags --refs origin "refs/tags/$major_tag.*" \
+            | sed 's|.*refs/tags/v||' \
+            | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' \
+            | sort -V | tail -n 1)"
+          if [ "$newest" != "$VERSION" ]; then
+            echo "$TAG is not the newest stable $major_tag release ($newest); leaving $major_tag alone"
+            exit 0
+          fi
+          git push --force origin "$(git rev-parse "$TAG^{commit}"):refs/tags/$major_tag"
+          echo "Moved $major_tag to $TAG" >> "$GITHUB_STEP_SUMMARY"

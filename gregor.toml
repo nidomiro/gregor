@@ -1,0 +1,36 @@
+# gregor releases itself: `.github/workflows/release.yml` runs `gregor plan` and
+# `gregor release` built from this repository.
+
+[release]
+tag-template         = "v{version}"
+initial-version      = "0.1.0"
+pre-release-channels = ["alpha", "beta", "rc"]
+
+[[release.branches]]
+pattern = "main"
+
+[[release.branches]]
+pattern  = "hotfix/*"
+max-bump = "patch"
+
+[[files]]
+path = "Cargo.toml"
+kind = "toml"
+key  = "package.version"
+
+# gregor's own package entry; Cargo rejects `--locked` builds when it is stale.
+[[files]]
+path    = "Cargo.lock"
+kind    = "regex"
+pattern = '(?m)^name = "gregor"\nversion = "(?<version>[^"]+)"$'
+
+# `default: "…" # gregor:version` of the action's `version` input.
+[[files]]
+path = "action.yml"
+kind = "markers"
+
+# Install snippets pinned to the latest stable release.
+[[files]]
+path     = "README.md"
+kind     = "markers"
+channels = ["stable"]
