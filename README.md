@@ -123,7 +123,7 @@ The action installs gregor (via [mise](https://github.com/jdx/mise-action)) and 
 command:
 
 ```yaml
-- uses: nidomiro/gregor@b3eb7fa231038c6a93b7f222d588ec471c849e86 # v0.1.0
+- uses: nidomiro/gregor@a26b6e6176d31e05ecc698829bdbf429f2213ac3 # v0.2.0
   id: plan
   with:
     command: plan
@@ -495,7 +495,7 @@ git switch -c hotfix/1.0 v1.0.0
          fetch-depth: 0
          token: ${{ steps.app-token.outputs.token }}
      # … git identity …
-     - uses: nidomiro/gregor@b3eb7fa231038c6a93b7f222d588ec471c849e86 # v0.1.0
+     - uses: nidomiro/gregor@a26b6e6176d31e05ecc698829bdbf429f2213ac3 # v0.2.0
        with:
          command: release
          token: ${{ steps.app-token.outputs.token }}
