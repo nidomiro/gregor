@@ -11,6 +11,7 @@ publish = false
 [dependencies]
 anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
+git-conventional = "1.1.0"
 globset = "0.4.22"
 regex = "1.13.2"
 semver = { version = "1.0.28", features = ["serde"] }
