@@ -119,7 +119,8 @@ pub enum PlanError {
 /// Computes the next release (§3.3).
 ///
 /// `release-note` changes never bump the version and never trigger a release on their own:
-/// without any other change since the baseline there is nothing to release.
+/// without any other change since the baseline there is nothing to release. An explicit
+/// `request.release_as` always releases, even without any change.
 pub fn plan(input: &PlanInput) -> Result<PlanOutcome, PlanError> {
     let PlanInput {
         config,
@@ -207,7 +208,8 @@ pub fn plan(input: &PlanInput) -> Result<PlanOutcome, PlanError> {
         }
     }
     let triggers_release = changes.iter().any(|c| c.kind != RELEASE_NOTE_TYPE);
-    if (bump == Bump::None && release_as.is_none()) || !triggers_release {
+    let nothing_changed = (bump == Bump::None && release_as.is_none()) || !triggers_release;
+    if nothing_changed && request.release_as.is_none() {
         return Ok(PlanOutcome::NothingToRelease);
     }
 
@@ -624,6 +626,19 @@ mod tests {
                 Some("3.0.0"),
                 vec![docs.clone()],
                 Ok("v3.0.0"),
+            ),
+            (Channel::Stable, Some("3.0.0"), vec![], Ok("v3.0.0")),
+            (
+                pre("rc"),
+                Some("3.0.0"),
+                vec![commit("c3", "release-note: Big rewrite")],
+                Ok("v3.0.0-rc.1"),
+            ),
+            (
+                Channel::Stable,
+                Some("2.0.0-rc.1"),
+                vec![],
+                Err(PlanError::ReleaseAsNotPlain(semver("2.0.0-rc.1"))),
             ),
             (
                 Channel::Stable,
