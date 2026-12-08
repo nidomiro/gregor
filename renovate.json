@@ -14,7 +14,8 @@
     ]
   },
   "ignorePaths": [],
-  "schedule": ["before 6am on monday"],
+  "schedule": ["before 6am"],
+  "minimumReleaseAge": "2 days",
   "lockFileMaintenance": {
     "enabled": true,
     "schedule": ["before 6am on monday"]
