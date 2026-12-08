@@ -16,17 +16,29 @@ pub struct Tag {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PushOutcome {
     Pushed,
-    /// The remote rejected the push, e.g. because the branch moved (non-fast-forward).
-    /// With `--atomic`, nothing was updated.
+    /// The push was refused. With `--atomic`, nothing was updated.
     Rejected {
+        reason: PushRejection,
+        /// git's per-ref summaries, one line per rejected ref.
         message: String,
     },
+}
+
+/// Why a push was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushRejection {
+    /// The local state is outdated: the branch moved on the remote (non-fast-forward,
+    /// `fetch first`) or the tag already exists there. Rerunning on fresh state can help.
+    Stale,
+    /// The remote refused the update, e.g. a hook or branch protection.
+    Remote,
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
     #[error("failed to run git: {0}")]
     Spawn(#[from] std::io::Error),
+    /// `stderr` holds git's stdout instead when stderr was empty.
     #[error("`git {args}` failed: {stderr}")]
     Command { args: String, stderr: String },
     #[error("unexpected output from `git {args}`: {message}")]
@@ -69,7 +81,8 @@ pub trait Repo {
     ) -> Result<(), GitError>;
 
     /// `git push --atomic <remote> [HEAD:refs/heads/<branch>] refs/tags/<tag>`.
-    /// Without `branch`, only the tag is pushed.
+    /// Without `branch`, only the tag is pushed. A refused push is
+    /// `Ok(PushOutcome::Rejected)`; failing to reach the remote is an error.
     fn push_atomic(
         &self,
         remote: &str,
@@ -88,16 +101,35 @@ pub trait Repo {
 #[derive(Debug, Clone)]
 pub struct GitCli {
     root: PathBuf,
+    /// Environment changes for every git process: `Some` sets, `None` removes.
+    env: Vec<(OsString, Option<OsString>)>,
 }
 
 impl GitCli {
     /// Opens the repository containing `start` (`git rev-parse --show-toplevel`).
+    /// Runs with the inherited environment; [`GitCli::with_env`] applies afterwards.
     pub fn discover(start: &Path) -> Result<Self, GitError> {
         let args = os_args(["rev-parse", "--show-toplevel"]);
-        let output = stdout_string(&args, checked(&args, git_command(start, &args).output()?)?)?;
+        let mut command = Command::new("git");
+        command.arg("-C").arg(start).args(&args);
+        let output = stdout_string(&args, checked(&args, command.output()?)?)?;
         Ok(Self {
             root: PathBuf::from(output.trim_end_matches(['\n', '\r'])),
+            env: Vec::new(),
         })
+    }
+
+    /// Sets an environment variable for every git process this instance starts.
+    pub fn with_env(mut self, key: impl Into<OsString>, value: impl Into<OsString>) -> Self {
+        self.env.push((key.into(), Some(value.into())));
+        self
+    }
+
+    /// Removes an inherited environment variable for every git process this instance
+    /// starts.
+    pub fn without_env(mut self, key: impl Into<OsString>) -> Self {
+        self.env.push((key.into(), None));
+        self
     }
 
     /// Root of the working tree.
@@ -118,7 +150,15 @@ impl GitCli {
 
     /// Runs git in the repository root without interpreting the exit status.
     fn output(&self, args: &[OsString]) -> Result<Output, GitError> {
-        Ok(git_command(&self.root, args).output()?)
+        let mut command = Command::new("git");
+        command.arg("-C").arg(&self.root).args(args);
+        for (key, value) in &self.env {
+            match value {
+                Some(value) => command.env(key, value),
+                None => command.env_remove(key),
+            };
+        }
+        Ok(command.output()?)
     }
 
     /// Runs `args` where exit code 1 without stderr means "no" (`Ok(None)`).
@@ -218,10 +258,14 @@ impl Repo for GitCli {
     ) -> Result<Vec<RawCommit>, GitError> {
         // `-z` terminates each commit with NUL, and NUL cannot occur in commit messages,
         // so every commit is exactly three NUL-terminated fields.
+        // Options that user config could turn into extra output are disabled explicitly.
         let mut args = os_args([
             "log",
             "-z",
             "--topo-order",
+            "--no-show-signature",
+            "--no-color",
+            "--no-notes",
             "--format=%H%x00%P%x00%B",
             include.0.as_str(),
         ]);
@@ -283,6 +327,7 @@ impl Repo for GitCli {
             "--cleanup=whitespace",
             "--message",
             message,
+            "--",
             name,
             commit.0.as_str(),
         ])?;
@@ -295,7 +340,7 @@ impl Repo for GitCli {
         branch: Option<&str>,
         tag: &str,
     ) -> Result<PushOutcome, GitError> {
-        let mut args = os_args(["push", "--atomic", "--porcelain", remote]);
+        let mut args = os_args(["push", "--atomic", "--porcelain", "--", remote]);
         if let Some(branch) = branch {
             args.push(format!("HEAD:refs/heads/{branch}").into());
         }
@@ -306,17 +351,37 @@ impl Repo for GitCli {
             return Ok(PushOutcome::Pushed);
         }
         // Porcelain lines: `<flag>\t<from>:<to>\t<summary>`, flag `!` = rejected.
+        // With `--atomic`, refs that were fine report `[rejected] (atomic push failed)`
+        // and say nothing about the cause.
         let stdout = String::from_utf8_lossy(&output.stdout);
-        let rejected: Vec<String> = stdout
+        let rejected: Vec<&str> = stdout
             .lines()
             .filter_map(|line| line.strip_prefix("!\t"))
-            .map(|line| line.replace('\t', " "))
             .collect();
-        if rejected.is_empty() {
-            return Err(command_error(&args, &output));
+        let summaries = rejected
+            .iter()
+            .filter_map(|line| line.split('\t').nth(1))
+            .filter(|summary| !summary.ends_with("(atomic push failed)"));
+        let mut reason = None;
+        for summary in summaries {
+            if summary.starts_with("[rejected]") {
+                reason = Some(PushRejection::Stale);
+                break;
+            }
+            if summary.starts_with("[remote rejected]") || summary.starts_with("[remote failure]") {
+                reason = Some(PushRejection::Remote);
+            }
         }
+        let Some(reason) = reason else {
+            return Err(command_error(&args, &output));
+        };
         Ok(PushOutcome::Rejected {
-            message: rejected.join("\n"),
+            reason,
+            message: rejected
+                .iter()
+                .map(|line| line.replace('\t', " "))
+                .collect::<Vec<_>>()
+                .join("\n"),
         })
     }
 
@@ -326,6 +391,7 @@ impl Repo for GitCli {
         let output = self.run([
             "ls-remote",
             "--tags",
+            "--",
             remote,
             reference.as_str(),
             peeled_reference.as_str(),
@@ -343,15 +409,9 @@ impl Repo for GitCli {
     }
 
     fn remote_url(&self, remote: &str) -> Result<String, GitError> {
-        let output = self.run(["remote", "get-url", remote])?;
+        let output = self.run(["remote", "get-url", "--", remote])?;
         Ok(output.trim_end().to_owned())
     }
-}
-
-fn git_command(dir: &Path, args: &[OsString]) -> Command {
-    let mut command = Command::new("git");
-    command.arg("-C").arg(dir).args(args);
-    command
 }
 
 fn os_args<I, S>(args: I) -> Vec<OsString>
@@ -379,11 +439,18 @@ fn checked(args: &[OsString], output: Output) -> Result<Vec<u8>, GitError> {
 }
 
 fn command_error(args: &[OsString], output: &Output) -> GitError {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = stderr.trim_end();
+    let message = if stderr.is_empty() {
+        String::from_utf8_lossy(&output.stdout)
+            .trim_end()
+            .to_owned()
+    } else {
+        stderr.to_owned()
+    };
     GitError::Command {
         args: display_args(args),
-        stderr: String::from_utf8_lossy(&output.stderr)
-            .trim_end()
-            .to_owned(),
+        stderr: message,
     }
 }
 
@@ -392,4 +459,41 @@ fn stdout_string(args: &[OsString], stdout: Vec<u8>) -> Result<String, GitError>
         args: display_args(args),
         message: format!("not UTF-8: {error}"),
     })
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+
+    use pretty_assertions::assert_eq;
+
+    use super::*;
+
+    #[test]
+    fn command_error_falls_back_to_stdout_when_stderr_is_empty() {
+        let cases = [
+            ("", "only stdout\n", "only stdout"),
+            ("from stderr\n", "from stdout\n", "from stderr"),
+            ("", "", ""),
+        ];
+
+        let messages: Vec<String> = cases
+            .iter()
+            .map(|(stderr, stdout, _)| {
+                let output = Output {
+                    status: ExitStatus::from_raw(1 << 8),
+                    stdout: stdout.as_bytes().to_vec(),
+                    stderr: stderr.as_bytes().to_vec(),
+                };
+                command_error(&os_args(["push"]), &output).to_string()
+            })
+            .collect();
+
+        let expected: Vec<String> = cases
+            .iter()
+            .map(|(_, _, message)| format!("`git push` failed: {message}"))
+            .collect();
+        assert_eq!(messages, expected);
+    }
 }

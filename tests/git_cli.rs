@@ -1,8 +1,8 @@
 //! `GitCli` against real temporary repositories.
 //!
-//! The helpers below isolate every git process they start from the user's configuration.
-//! `GitCli` itself runs with the inherited environment, so each test repository carries
-//! identity, signing, and hook settings in its local `.git/config`.
+//! Every git process, whether started by the helpers below or by `GitCli`, runs without
+//! user or system config. Identity, signing, and hook settings live in each test
+//! repository's local `.git/config`.
 
 use std::cell::Cell;
 use std::fs;
@@ -10,9 +10,37 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use gregor::commits::{CommitId, RawCommit};
-use gregor::git::{GitCli, GitError, PushOutcome, Repo, Tag};
+use gregor::git::{GitCli, GitError, PushOutcome, PushRejection, Repo, Tag};
 use pretty_assertions::assert_eq;
 use tempfile::TempDir;
+
+/// Variables that would point git at another repository.
+const REPOSITORY_ENV: [&str; 3] = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"];
+
+/// Applies the isolation every test git process needs.
+fn isolated(command: &mut Command) -> &mut Command {
+    command
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("LC_ALL", "C");
+    for key in REPOSITORY_ENV {
+        command.env_remove(key);
+    }
+    command
+}
+
+/// `GitCli` for `path` with the same isolation as [`isolated`].
+fn isolated_cli(path: &Path) -> GitCli {
+    let mut cli = GitCli::discover(path)
+        .expect("discover test repo")
+        .with_env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .with_env("GIT_CONFIG_NOSYSTEM", "1")
+        .with_env("LC_ALL", "C");
+    for key in REPOSITORY_ENV {
+        cli = cli.without_env(key);
+    }
+    cli
+}
 
 /// A temporary repository plus a fake clock, so commit dates (and thus ids and log order)
 /// are deterministic.
@@ -69,7 +97,7 @@ impl TestRepo {
     }
 
     fn cli(&self) -> GitCli {
-        GitCli::discover(self.path()).expect("discover test repo")
+        isolated_cli(self.path())
     }
 
     /// Runs git isolated from user and system config; returns trimmed stdout.
@@ -77,12 +105,7 @@ impl TestRepo {
         let tick = self.clock.get() + 1;
         self.clock.set(tick);
         let date = format!("@{} +0000", 1_700_000_000 + tick * 60);
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(self.path())
-            .args(args)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
+        let output = isolated(Command::new("git").arg("-C").arg(self.path()).args(args))
             .env("GIT_AUTHOR_NAME", "Test User")
             .env("GIT_AUTHOR_EMAIL", "test@example.com")
             .env("GIT_COMMITTER_NAME", "Test User")
@@ -113,15 +136,15 @@ impl TestRepo {
 
     /// `Some(commit)` the ref resolves to (peeled), `None` if it does not exist.
     fn resolve(&self, reference: &str) -> Option<CommitId> {
-        let output = Command::new("git")
-            .arg("-C")
-            .arg(self.path())
-            .args(["rev-parse", "--verify", "--quiet"])
-            .arg(format!("{reference}^{{commit}}"))
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .output()
-            .expect("run git");
+        let output = isolated(
+            Command::new("git")
+                .arg("-C")
+                .arg(self.path())
+                .args(["rev-parse", "--verify", "--quiet"])
+                .arg(format!("{reference}^{{commit}}")),
+        )
+        .output()
+        .expect("run git");
         output.status.success().then(|| {
             CommitId(
                 String::from_utf8(output.stdout)
@@ -363,6 +386,54 @@ fn commits_of_an_empty_range_are_empty() {
 }
 
 #[test]
+fn commits_ignore_log_show_signature_from_config() {
+    let repo = TestRepo::new();
+    let key = repo.path().join(".git/signing-key");
+    let status = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", "test", "-f"])
+        .arg(&key)
+        .status()
+        .expect("run ssh-keygen");
+    assert!(status.success(), "ssh-keygen failed");
+    repo.git(&["config", "gpg.format", "ssh"]);
+    repo.git(&[
+        "config",
+        "user.signingkey",
+        key.to_str().expect("UTF-8 path"),
+    ]);
+    repo.git(&[
+        "commit",
+        "--quiet",
+        "--allow-empty",
+        "-S",
+        "--message",
+        "feat: signed",
+    ]);
+    let signed = repo.rev_parse("HEAD");
+    let unsigned = repo.commit("fix: unsigned");
+    repo.git(&["config", "log.showSignature", "true"]);
+    repo.git(&["config", "color.ui", "always"]);
+
+    let commits = repo.cli().commits(None, &unsigned).expect("log");
+
+    assert_eq!(
+        commits,
+        vec![
+            RawCommit {
+                id: unsigned,
+                message: "fix: unsigned".to_owned(),
+                parent_count: 1,
+            },
+            RawCommit {
+                id: signed,
+                message: "feat: signed".to_owned(),
+                parent_count: 0,
+            },
+        ]
+    );
+}
+
+#[test]
 fn commits_include_merge_commits_with_both_parents_counted() {
     let repo = TestRepo::new();
     let base = repo.commit("feat: base");
@@ -522,14 +593,14 @@ fn push_atomic_is_rejected_when_the_remote_branch_moved() {
         .expect("push");
 
     let outcome = match outcome {
-        PushOutcome::Rejected { message } => {
-            let refs: Vec<&str> = message
+        PushOutcome::Rejected { reason, message } => {
+            let refs: Vec<String> = message
                 .lines()
-                .map(|line| line.split(' ').next().unwrap_or_default())
+                .map(|line| line.split(' ').next().unwrap_or_default().to_owned())
                 .collect();
-            format!("rejected: {}", refs.join(", "))
+            Some((reason, refs))
         }
-        PushOutcome::Pushed => "pushed".to_owned(),
+        PushOutcome::Pushed => None,
     };
     let result = (
         outcome,
@@ -539,11 +610,83 @@ fn push_atomic_is_rejected_when_the_remote_branch_moved() {
     assert_eq!(
         result,
         (
-            "rejected: HEAD:refs/heads/main, refs/tags/v1.0.0:refs/tags/v1.0.0".to_owned(),
+            Some((
+                PushRejection::Stale,
+                vec![
+                    "HEAD:refs/heads/main".to_owned(),
+                    "refs/tags/v1.0.0:refs/tags/v1.0.0".to_owned(),
+                ]
+            )),
             Some(concurrent),
             None,
         )
     );
+}
+
+#[test]
+fn push_atomic_is_stale_when_the_tag_already_exists_on_the_remote() {
+    let (repo, origin) = repo_with_origin();
+    let initial = repo.rev_parse("HEAD");
+    let other = TestRepo::clone_of(&origin);
+    other.git(&["tag", "v1.0.0"]);
+    other.git(&["push", "--quiet", "origin", "v1.0.0"]);
+    let release = repo.commit("chore(release): 1.0.0");
+    let cli = repo.cli();
+    cli.create_annotated_tag("v1.0.0", &release, "Release 1.0.0")
+        .expect("tag");
+
+    let outcome = cli
+        .push_atomic("origin", Some("main"), "v1.0.0")
+        .expect("push");
+
+    let reason = match outcome {
+        PushOutcome::Rejected { reason, .. } => Some(reason),
+        PushOutcome::Pushed => None,
+    };
+    let result = (
+        reason,
+        origin.resolve("refs/heads/main"),
+        origin.resolve("refs/tags/v1.0.0"),
+    );
+    assert_eq!(
+        result,
+        (
+            Some(PushRejection::Stale),
+            Some(initial.clone()),
+            Some(initial)
+        )
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn push_atomic_reports_a_remote_refusal() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (repo, origin) = repo_with_origin();
+    let initial = repo.rev_parse("HEAD");
+    let hook = origin.path().join("hooks/pre-receive");
+    fs::write(&hook, "#!/bin/sh\necho 'protected branch' >&2\nexit 1\n").expect("write hook");
+    fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).expect("chmod hook");
+    let release = repo.commit("chore(release): 1.0.0");
+    let cli = repo.cli();
+    cli.create_annotated_tag("v1.0.0", &release, "Release 1.0.0")
+        .expect("tag");
+
+    let outcome = cli
+        .push_atomic("origin", Some("main"), "v1.0.0")
+        .expect("push");
+
+    let reason = match outcome {
+        PushOutcome::Rejected { reason, .. } => Some(reason),
+        PushOutcome::Pushed => None,
+    };
+    let result = (
+        reason,
+        origin.resolve("refs/heads/main"),
+        origin.resolve("refs/tags/v1.0.0"),
+    );
+    assert_eq!(result, (Some(PushRejection::Remote), Some(initial), None));
 }
 
 #[test]
@@ -583,7 +726,39 @@ fn push_atomic_to_an_unknown_remote_is_an_error() {
     };
     assert_eq!(
         args,
-        "push --atomic --porcelain nowhere HEAD:refs/heads/main refs/tags/v1.0.0"
+        "push --atomic --porcelain -- nowhere HEAD:refs/heads/main refs/tags/v1.0.0"
+    );
+}
+
+#[test]
+fn remote_and_tag_names_are_never_parsed_as_options() {
+    let (repo, origin) = repo_with_origin();
+    let initial = repo.rev_parse("HEAD");
+    repo.git(&["remote", "add", "--", "-dash", origin.path_str()]);
+    repo.git(&["tag", "v1.0.0"]);
+    let cli = repo.cli();
+
+    let result = (
+        cli.remote_url("-dash").expect("remote url"),
+        cli.remote_tag("-dash", "v1.0.0").expect("ls-remote"),
+        cli.push_atomic("-dash", None, "v1.0.0").expect("push"),
+        cli.remote_url("-v").is_err(),
+        cli.remote_tag("--upload-pack=false", "v1.0.0").is_err(),
+        cli.push_atomic("--dry-run", None, "v1.0.0").is_err(),
+        cli.create_annotated_tag("--force", &initial, "message")
+            .is_err(),
+    );
+    assert_eq!(
+        result,
+        (
+            origin.path_str().to_owned(),
+            None,
+            PushOutcome::Pushed,
+            true,
+            true,
+            true,
+            true,
+        )
     );
 }
 
