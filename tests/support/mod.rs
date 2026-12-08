@@ -1,0 +1,152 @@
+//! Temporary repositories and a runner for the `gregor` binary.
+//!
+//! Every git process, whether started here or by gregor, runs without user or system
+//! config. Identity, signing, and hook settings live in each repository's `.git/config`.
+
+#![allow(dead_code, reason = "each test binary uses a different subset")]
+
+use std::cell::Cell;
+use std::fs;
+use std::path::Path;
+use std::process::Command;
+
+use tempfile::TempDir;
+
+/// Variables that would point git at another repository or make gregor write CI files.
+const REMOVED_ENV: [&str; 5] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GITHUB_OUTPUT",
+    "GITHUB_STEP_SUMMARY",
+];
+
+/// 2024-01-01T12:00:00Z
+const START: u64 = 1_704_110_400;
+const DAY: u64 = 86_400;
+
+/// Applies the isolation every git and gregor process needs.
+fn isolated(command: &mut Command) -> &mut Command {
+    command
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("LC_ALL", "C");
+    for key in REMOVED_ENV {
+        command.env_remove(key);
+    }
+    command
+}
+
+/// Exit code, stdout, and stderr of a gregor run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Run {
+    pub code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// A repository on branch `main` with a fake clock: every git command happens one day
+/// after the previous one, so commit dates and ids are deterministic.
+pub struct TestRepo {
+    dir: TempDir,
+    clock: Cell<u64>,
+}
+
+impl TestRepo {
+    pub fn new() -> Self {
+        let repo = Self {
+            dir: TempDir::new().expect("create temp dir"),
+            clock: Cell::new(0),
+        };
+        repo.git(&["init", "--quiet", "--initial-branch=main"]);
+        repo.git(&["config", "user.name", "Test User"]);
+        repo.git(&["config", "user.email", "test@example.com"]);
+        repo.git(&["config", "commit.gpgsign", "false"]);
+        repo.git(&["config", "tag.gpgsign", "false"]);
+        repo.git(&["config", "core.hooksPath", "/dev/null"]);
+        repo
+    }
+
+    pub fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// Runs git; returns trimmed stdout.
+    pub fn git(&self, args: &[&str]) -> String {
+        let tick = self.clock.get() + 1;
+        self.clock.set(tick);
+        let date = format!("@{} +0000", START + tick * DAY);
+        let output = isolated(Command::new("git").arg("-C").arg(self.path()).args(args))
+            .env("GIT_AUTHOR_NAME", "Test User")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test User")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .env("GIT_AUTHOR_DATE", &date)
+            .env("GIT_COMMITTER_DATE", &date)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout)
+            .expect("UTF-8 output")
+            .trim_end()
+            .to_owned()
+    }
+
+    /// An empty commit with `message`.
+    pub fn commit(&self, message: &str) {
+        self.git(&["commit", "--quiet", "--allow-empty", "--message", message]);
+    }
+
+    /// Writes `content` to `path` (relative to the root) and commits everything.
+    pub fn commit_file(&self, path: &str, content: &str, message: &str) {
+        self.write(path, content);
+        self.git(&["add", "--all"]);
+        self.git(&["commit", "--quiet", "--message", message]);
+    }
+
+    /// Annotated tag on `HEAD`.
+    pub fn tag(&self, name: &str) {
+        self.git(&["tag", "--annotate", "--message", name, name]);
+    }
+
+    pub fn head(&self) -> String {
+        self.git(&["rev-parse", "HEAD"])
+    }
+
+    pub fn write(&self, path: &str, content: &str) {
+        fs::write(self.path().join(path), content).expect("write file");
+    }
+
+    pub fn read(&self, path: &str) -> String {
+        fs::read_to_string(self.path().join(path)).expect("read file")
+    }
+
+    /// Runs the gregor binary in the repository root.
+    pub fn gregor(&self, args: &[&str]) -> Run {
+        self.gregor_with_env(args, &[])
+    }
+
+    /// Runs the gregor binary in the repository root with extra environment variables.
+    pub fn gregor_with_env(&self, args: &[&str], env: &[(&str, &Path)]) -> Run {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_gregor"));
+        isolated(command.current_dir(self.path()).args(args));
+        for (key, value) in env {
+            command.env(key, value);
+        }
+        let output = command.output().expect("run gregor");
+        Run {
+            code: output.status.code().expect("exit code"),
+            stdout: String::from_utf8(output.stdout).expect("UTF-8 stdout"),
+            stderr: String::from_utf8(output.stderr).expect("UTF-8 stderr"),
+        }
+    }
+}
+
+/// Today's date as gregor dates a planned release, for replacing it in snapshots.
+pub fn today() -> String {
+    jiff::ZonedDateTime::now().date().to_string()
+}

@@ -1,0 +1,9 @@
+---
+source: tests/cli_changelog.rs
+expression: "run.stdout.replace(&today(), \"[today]\")"
+---
+## [1.2.0-beta.1](https://github.com/acme/widget/compare/v1.1.0...v1.2.0-beta.1) ([today])
+
+### Features
+
+* **stream:** stream results ([#20](https://github.com/acme/widget/pull/20)) ([7ec76a7](https://github.com/acme/widget/commit/7ec76a72bd77eb6242d7bd6d92ddad693905176c))

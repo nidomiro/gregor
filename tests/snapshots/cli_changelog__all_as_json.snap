@@ -1,0 +1,91 @@
+---
+source: tests/cli_changelog.rs
+expression: run.stdout
+---
+[
+  {
+    "version": "1.1.0",
+    "tag": "v1.1.0",
+    "date": "2024-01-21",
+    "prerelease": false,
+    "compare_url": "https://github.com/acme/widget/compare/v1.0.0...v1.1.0",
+    "release_notes": [
+      {
+        "title": "New batching API",
+        "body": "Load many keys at once:\n\n```kotlin\nloader.loadMany(keys)\n```"
+      }
+    ],
+    "sections": [
+      {
+        "title": "Features",
+        "items": [
+          {
+            "scope": "batch",
+            "description": "add batch loading",
+            "commit": "8db0c6b5e29e1e16f795504ee7884f82d56e0016",
+            "commit_url": "https://github.com/acme/widget/commit/8db0c6b5e29e1e16f795504ee7884f82d56e0016",
+            "pull_request": 12,
+            "pull_request_url": "https://github.com/acme/widget/pull/12"
+          }
+        ]
+      },
+      {
+        "title": "Bug Fixes",
+        "items": [
+          {
+            "scope": null,
+            "description": "close the cache on shutdown",
+            "commit": "e109a69fee92de2f550227c2719eb824872eaebc",
+            "commit_url": "https://github.com/acme/widget/commit/e109a69fee92de2f550227c2719eb824872eaebc",
+            "pull_request": 15,
+            "pull_request_url": "https://github.com/acme/widget/pull/15"
+          },
+          {
+            "scope": "batch",
+            "description": "keep the key order",
+            "commit": "4635c4d1c22e74f2100421e4fccc84a60fa63ed9",
+            "commit_url": "https://github.com/acme/widget/commit/4635c4d1c22e74f2100421e4fccc84a60fa63ed9",
+            "pull_request": 13,
+            "pull_request_url": "https://github.com/acme/widget/pull/13"
+          }
+        ]
+      },
+      {
+        "title": "Performance",
+        "items": [
+          {
+            "scope": null,
+            "description": "cache lookups",
+            "commit": "d2ec0fd942d7fb0ab576b6755256197bff17207a",
+            "commit_url": "https://github.com/acme/widget/commit/d2ec0fd942d7fb0ab576b6755256197bff17207a",
+            "pull_request": null,
+            "pull_request_url": null
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "version": "1.0.0",
+    "tag": "v1.0.0",
+    "date": "2024-01-11",
+    "prerelease": false,
+    "compare_url": null,
+    "release_notes": [],
+    "sections": [
+      {
+        "title": "Features",
+        "items": [
+          {
+            "scope": null,
+            "description": "load single keys",
+            "commit": "5fdddb26d047fc53ec6a8b2d4656b3a76484f5de",
+            "commit_url": "https://github.com/acme/widget/commit/5fdddb26d047fc53ec6a8b2d4656b3a76484f5de",
+            "pull_request": null,
+            "pull_request_url": null
+          }
+        ]
+      }
+    ]
+  }
+]

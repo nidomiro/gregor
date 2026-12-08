@@ -1,0 +1,32 @@
+---
+source: tests/cli_plan.rs
+expression: "run.stdout.replace(&today(), \"[today]\").replace(&head, \"[head]\")"
+---
+Version:         1.2.0-rc.1
+Tag:             v1.2.0-rc.1
+Channel:         rc
+Bump:            minor
+Previous stable: 1.1.0 (v1.1.0)
+Baseline:        1.1.0 (v1.1.0)
+Commit:          [head]
+
+File changes:
+
+--- a/gradle.properties
++++ b/gradle.properties
+@@ -1,2 +1,2 @@
+ group=com.acme
+-version=1.1.0
++version=1.2.0-rc.1
+
+Release entry:
+
+## [1.2.0-rc.1](https://github.com/acme/widget/compare/v1.1.0...v1.2.0-rc.1) ([today])
+
+### Features
+
+* **stream:** stream results ([#20](https://github.com/acme/widget/pull/20)) ([72bb874](https://github.com/acme/widget/commit/72bb874d6de96b3ad8415878dc387d502c665bba))
+
+### Bug Fixes
+
+* **stream:** flush on close ([#21](https://github.com/acme/widget/pull/21)) ([886bfb0](https://github.com/acme/widget/commit/[head]))

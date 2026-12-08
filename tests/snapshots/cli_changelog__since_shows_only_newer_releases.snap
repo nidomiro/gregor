@@ -1,0 +1,26 @@
+---
+source: tests/cli_changelog.rs
+expression: run.stdout
+---
+## [1.1.0](https://github.com/acme/widget/compare/v1.0.0...v1.1.0) (2024-01-21)
+
+### New batching API
+
+Load many keys at once:
+
+```kotlin
+loader.loadMany(keys)
+```
+
+### Features
+
+* **batch:** add batch loading ([#12](https://github.com/acme/widget/pull/12)) ([8db0c6b](https://github.com/acme/widget/commit/8db0c6b5e29e1e16f795504ee7884f82d56e0016))
+
+### Bug Fixes
+
+* close the cache on shutdown ([#15](https://github.com/acme/widget/pull/15)) ([e109a69](https://github.com/acme/widget/commit/e109a69fee92de2f550227c2719eb824872eaebc))
+* **batch:** keep the key order ([#13](https://github.com/acme/widget/pull/13)) ([4635c4d](https://github.com/acme/widget/commit/4635c4d1c22e74f2100421e4fccc84a60fa63ed9))
+
+### Performance
+
+* cache lookups ([d2ec0fd](https://github.com/acme/widget/commit/d2ec0fd942d7fb0ab576b6755256197bff17207a))
