@@ -182,9 +182,12 @@ fn changelog(cli: &Cli, args: &ChangelogArgs) -> anyhow::Result<()> {
         if entries.is_empty() {
             notice = Some(match &args.since {
                 Some(tag) => {
-                    format!("No releases outside the history of `{tag}` are reachable from HEAD.")
+                    format!(
+                        "No releases with notable changes outside the history of `{tag}` are \
+                         reachable from HEAD."
+                    )
                 }
-                None => "No releases are reachable from HEAD.".to_owned(),
+                None => "No releases with notable changes are reachable from HEAD.".to_owned(),
             });
         }
         entries

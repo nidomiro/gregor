@@ -227,6 +227,10 @@ formats need only a new renderer.
   configured sections. Its inputs are the version and the commits in its §3.2 range.
 - The same entry is used for the GitHub Release body (§8.3), the `gregor plan` preview,
   and `gregor changelog`.
+- A breaking change is listed only in the breaking section (`breaking = true`), not
+  additionally in its type's section. Without a breaking section it stays in its type's
+  section.
+- An entry without release notes and section items reads "No notable changes.".
 - Output formats: `markdown` (default) and `json`. More formats only need a renderer.
 
 ### 7.2 Release notes via `release-note:` commits
@@ -269,6 +273,9 @@ git commit --allow-empty -m "release-note: New batching API" -m "Markdown body �
   reachable. Pre-release entries of a line that is not yet stable are shown.
 - Branched releases merged into the current branch are reachable, so they appear in
   the right place automatically.
+- Releases without notable changes (no release notes, no section items) are left out;
+  only the planned entry (`gregor changelog` without flags, `plan`) says "No notable
+  changes.".
 - `--output markdown|json`, written to stdout. CI can generate a `CHANGELOG.md` for
   artifacts (jar, docs site) without committing it.
 - `--since` takes a tag. An unknown or unreachable tag, or a tag that does not match the

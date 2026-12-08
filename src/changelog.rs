@@ -42,6 +42,13 @@ pub struct Entry {
     pub sections: Vec<Section>,
 }
 
+impl Entry {
+    /// Neither release notes nor section items: rendered as "No notable changes.".
+    pub fn is_empty(&self) -> bool {
+        self.release_notes.is_empty() && self.sections.is_empty()
+    }
+}
+
 /// A hand-written note from a `release-note` commit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ReleaseNote {
@@ -72,9 +79,9 @@ pub struct Item {
 }
 
 /// Builds the entry for `release` from the conventional changes in its range (newest
-/// first). A change goes into every section it matches: by type, and into breaking
-/// sections when it is breaking. With a GitHub `slug`, commits, pull requests, and the
-/// compare view are linked.
+/// first). A breaking change goes into the breaking sections only, when any is
+/// configured; every other change goes into each section listing its type. With a
+/// GitHub `slug`, commits, pull requests, and the compare view are linked.
 pub fn build_entry(
     release: &EntryRelease,
     changes: &[Change],
@@ -82,6 +89,7 @@ pub fn build_entry(
     slug: Option<&RepoSlug>,
 ) -> Entry {
     let web_url = slug.map(RepoSlug::web_url);
+    let has_breaking_section = sections.iter().any(|section| section.breaking);
     let release_notes = changes
         .iter()
         .rev()
@@ -98,7 +106,11 @@ pub fn build_entry(
             items: changes
                 .iter()
                 .filter(|change| {
-                    (section.breaking && change.breaking) || section.types.contains(&change.kind)
+                    if change.breaking && has_breaking_section {
+                        section.breaking
+                    } else {
+                        section.types.contains(&change.kind)
+                    }
                 })
                 .map(|change| item(change, section.breaking, web_url.as_deref()))
                 .collect(),
@@ -243,7 +255,7 @@ fn render_entry(entry: &Entry) -> String {
             out.push_str(&render_item(item));
         }
     }
-    if entry.release_notes.is_empty() && entry.sections.is_empty() {
+    if entry.is_empty() {
         out.push_str("\nNo notable changes.\n");
     }
     out
@@ -372,7 +384,7 @@ mod tests {
     }
 
     #[test]
-    fn breaking_changes_appear_in_the_breaking_section_with_their_footer_text() {
+    fn breaking_changes_appear_only_in_the_breaking_section_with_their_footer_text() {
         let version = version("2.0.0-rc.1");
         let release = EntryRelease {
             version: &version,
@@ -408,11 +420,35 @@ mod tests {
              ### ⚠ Breaking Changes\n\
              \n\
              * **api:** `load` now returns a Result (b2b2b2b)\n\
-             * drop Java 8 (b1b1b1b)\n\
-             \n\
-             ### Features\n\
-             \n\
-             * **api:** make load fallible (b2b2b2b)\n"
+             * drop Java 8 (b1b1b1b)\n"
+        );
+    }
+
+    #[test]
+    fn without_a_breaking_section_breaking_changes_stay_in_their_type_section() {
+        let version = version("2.0.0");
+        let release = EntryRelease {
+            version: &version,
+            tag: "v2.0.0",
+            date: jiff::civil::date(2024, 5, 1),
+            previous_tag: None,
+        };
+        let changes = [Change {
+            breaking: true,
+            breaking_description: Some("`load` now returns a Result".into()),
+            ..change("b2b2b2b2b2", "feat", "make load fallible")
+        }];
+        let sections: Vec<SectionConfig> = ChangelogConfig::default()
+            .sections
+            .into_iter()
+            .filter(|section| !section.breaking)
+            .collect();
+
+        let entry = build_entry(&release, &changes, &sections, None);
+
+        assert_eq!(
+            render_markdown(&[entry]),
+            "## 2.0.0 (2024-05-01)\n\n### Features\n\n* make load fallible (b2b2b2b)\n"
         );
     }
 

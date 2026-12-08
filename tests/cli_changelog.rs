@@ -205,9 +205,43 @@ fn warns_when_no_release_is_reachable() {
             stdout: String::new(),
             stderr: "warning: 1 tag(s) match the tag template, but none is reachable from HEAD; \
                      versions start over at release.initial-version\n\
-                     No releases are reachable from HEAD.\n"
+                     No releases with notable changes are reachable from HEAD.\n"
                 .into(),
         }
+    );
+}
+
+#[test]
+fn all_and_since_hide_releases_without_notable_changes() {
+    let repo = TestRepo::new();
+    repo.commit_file("gregor.toml", CONFIG, "chore: set up gregor");
+    repo.commit("feat: load single keys");
+    repo.tag("v1.0.0");
+    repo.commit("docs: explain loading");
+    repo.tag("v1.0.1");
+    let feature = repo.git(&["rev-parse", "--short=7", "v1.0.0^{commit}"]);
+
+    let all = repo.gregor(&["changelog", "--all"]);
+    let since = repo.gregor(&["changelog", "--since", "v1.0.0"]);
+
+    assert_eq!(
+        [all, since],
+        [
+            Run {
+                code: 0,
+                stdout: format!(
+                    "## 1.0.0 (2024-01-10)\n\n### Features\n\n* load single keys ({feature})\n"
+                ),
+                stderr: String::new(),
+            },
+            Run {
+                code: 0,
+                stdout: String::new(),
+                stderr: "No releases with notable changes outside the history of `v1.0.0` are \
+                         reachable from HEAD.\n"
+                    .into(),
+            },
+        ]
     );
 }
 

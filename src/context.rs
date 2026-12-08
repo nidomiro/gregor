@@ -272,6 +272,7 @@ impl<'a, R: Repo> Context<'a, R> {
     /// (§7.3). With `since`, releases contained in that tag's history (the tag itself
     /// included) are left out, so a hotfix merged after the tag still shows up. Each
     /// entry covers the commits of its own §3.2 range and is dated by the tagged commit.
+    /// Entries without release notes and section items are left out.
     pub fn released_entries(&self, since: Option<&str>) -> Result<Vec<Entry>, ContextError> {
         let excluded = match since {
             None => HashSet::new(),
@@ -284,7 +285,7 @@ impl<'a, R: Repo> Context<'a, R> {
         for release in changelog::select(&self.releases, &excluded) {
             let baseline = self.baseline_of(release)?;
             let commits = self.commits_since(baseline, &release.commit)?;
-            entries.push(changelog::build_entry(
+            let entry = changelog::build_entry(
                 &EntryRelease {
                     version: &release.version,
                     tag: &release.tag,
@@ -294,7 +295,10 @@ impl<'a, R: Repo> Context<'a, R> {
                 &changes(&commits),
                 &self.config.changelog.sections,
                 self.github.as_ref(),
-            ));
+            );
+            if !entry.is_empty() {
+                entries.push(entry);
+            }
         }
         Ok(entries)
     }
