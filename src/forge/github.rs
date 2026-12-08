@@ -1,6 +1,7 @@
 //! GitHub Releases via the REST API (octocrab).
 
 use std::fmt::Write as _;
+use std::time::Duration;
 
 use octocrab::Octocrab;
 use serde::{Deserialize, Serialize};
@@ -8,6 +9,9 @@ use serde::{Deserialize, Serialize};
 use super::{Forge, ForgeError, NewRelease, PublishedRelease};
 
 const HOST: &str = "github.com";
+/// GitHub's SSH-over-HTTPS-port endpoint (`ssh://git@ssh.github.com:443/…`).
+const SSH_HOST: &str = "ssh.github.com";
+const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// `owner/name` of a GitHub repository.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,21 +22,36 @@ pub struct RepoSlug {
 
 impl RepoSlug {
     /// Parses a github.com remote URL:
-    /// `https://github.com/o/r(.git)`, `git@github.com:o/r(.git)`, or
-    /// `ssh://git@github.com/o/r(.git)`.
+    /// `https://github.com/o/r(.git)`, `git@github.com:o/r(.git)` (also with `:/o/r`),
+    /// `ssh://git@github.com/o/r(.git)`, `git+ssh://…`, `git://…`, and
+    /// `ssh://git@ssh.github.com:443/o/r(.git)`. Owner and name may only contain
+    /// `[A-Za-z0-9._-]`.
     pub fn from_remote_url(url: &str) -> Result<Self, ForgeError> {
         let unsupported = || ForgeError::UnsupportedRemote(url.to_owned());
 
-        let with_scheme = ["https://", "http://", "ssh://"]
+        let schemes = [
+            ("https://", false),
+            ("http://", false),
+            ("git://", false),
+            ("ssh://", true),
+            ("git+ssh://", true),
+        ];
+        let with_scheme = schemes
             .iter()
-            .find_map(|scheme| url.strip_prefix(scheme));
-        let (authority, path) = match with_scheme {
-            Some(rest) => rest.split_once('/').ok_or_else(unsupported)?,
+            .find_map(|(scheme, ssh)| url.strip_prefix(scheme).map(|rest| (rest, *ssh)));
+        let (authority, path, ssh) = match with_scheme {
+            Some((rest, ssh)) => {
+                let (authority, path) = rest.split_once('/').ok_or_else(unsupported)?;
+                (authority, path, ssh)
+            }
             // scp-like syntax: `[user@]host:path`
-            None => url
-                .split_once(':')
-                .filter(|(authority, _)| !authority.contains('/'))
-                .ok_or_else(unsupported)?,
+            None => {
+                let (authority, path) = url
+                    .split_once(':')
+                    .filter(|(authority, _)| !authority.contains('/'))
+                    .ok_or_else(unsupported)?;
+                (authority, path.strip_prefix('/').unwrap_or(path), true)
+            }
         };
         let host_and_port = authority
             .rsplit_once('@')
@@ -40,14 +59,23 @@ impl RepoSlug {
         let host = host_and_port
             .split_once(':')
             .map_or(host_and_port, |(host, _)| host);
-        if !host.eq_ignore_ascii_case(HOST) {
+        let known_host =
+            host.eq_ignore_ascii_case(HOST) || (ssh && host.eq_ignore_ascii_case(SSH_HOST));
+        if !known_host {
             return Err(unsupported());
         }
 
         let path = path.trim_end_matches('/');
         let path = path.strip_suffix(".git").unwrap_or(path);
+        let valid = |segment: &str| {
+            !segment.is_empty()
+                && !segment.chars().all(|c| c == '.')
+                && segment
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        };
         match path.split('/').collect::<Vec<_>>()[..] {
-            [owner, name] if !owner.is_empty() && !name.is_empty() => Ok(Self {
+            [owner, name] if valid(owner) && valid(name) => Ok(Self {
                 owner: owner.to_owned(),
                 name: name.to_owned(),
             }),
@@ -71,9 +99,7 @@ pub struct GitHub {
 impl GitHub {
     /// Client for api.github.com. Must be called within a Tokio runtime.
     pub fn new(token: String, slug: RepoSlug) -> Result<Self, ForgeError> {
-        let client = Octocrab::builder()
-            .personal_token(token)
-            .build()
+        let client = build_client(token, None)
             .map_err(|error| api_error("cannot create GitHub client", error))?;
         Ok(Self { client, slug })
     }
@@ -85,10 +111,7 @@ impl GitHub {
         slug: RepoSlug,
         base_uri: &str,
     ) -> Result<Self, ForgeError> {
-        let client = Octocrab::builder()
-            .personal_token(token)
-            .base_uri(base_uri)
-            .and_then(|builder| builder.build())
+        let client = build_client(token, Some(base_uri))
             .map_err(|error| api_error("cannot create GitHub client", error))?;
         Ok(Self { client, slug })
     }
@@ -99,6 +122,18 @@ impl GitHub {
             encode_path_segment(&self.slug.owner),
             encode_path_segment(&self.slug.name)
         )
+    }
+}
+
+fn build_client(token: String, base_uri: Option<&str>) -> Result<Octocrab, octocrab::Error> {
+    let builder = Octocrab::builder()
+        .personal_token(token)
+        .set_connect_timeout(Some(TIMEOUT))
+        .set_read_timeout(Some(TIMEOUT))
+        .set_write_timeout(Some(TIMEOUT));
+    match base_uri {
+        Some(base_uri) => builder.base_uri(base_uri)?.build(),
+        None => builder.build(),
     }
 }
 

@@ -273,6 +273,36 @@ fn repo_slug_from_remote_url() {
             "https://GitHub.com/nidomiro/my.repo.git",
             Ok(("nidomiro", "my.repo")),
         ),
+        (
+            "ssh://git@ssh.github.com:443/nidomiro/gregor.git",
+            Ok(("nidomiro", "gregor")),
+        ),
+        (
+            "git+ssh://git@github.com/nidomiro/gregor.git",
+            Ok(("nidomiro", "gregor")),
+        ),
+        (
+            "git://github.com/nidomiro/gregor.git",
+            Ok(("nidomiro", "gregor")),
+        ),
+        (
+            "git@github.com:/nidomiro/gregor.git",
+            Ok(("nidomiro", "gregor")),
+        ),
+        (
+            "git@ssh.github.com:nidomiro/gregor.git",
+            Ok(("nidomiro", "gregor")),
+        ),
+        (
+            "https://github.com/some_org-1/repo_name-2",
+            Ok(("some_org-1", "repo_name-2")),
+        ),
+        ("https://ssh.github.com/nidomiro/gregor.git", Err(())),
+        ("https://github.com/nidomiro/gregor.git?ref=main", Err(())),
+        ("https://github.com/nidomiro/gregor#readme", Err(())),
+        ("https://github.com/nidomiro/gre gor", Err(())),
+        ("https://github.com/nidomiro/..", Err(())),
+        ("ftp://github.com/nidomiro/gregor.git", Err(())),
         ("https://gitlab.com/nidomiro/gregor.git", Err(())),
         ("git@example.com:nidomiro/gregor.git", Err(())),
         ("https://github.com/nidomiro", Err(())),
