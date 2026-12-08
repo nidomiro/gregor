@@ -1,5 +1,6 @@
 //! Access to the git repository.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -43,11 +44,17 @@ pub enum GitError {
     Command { args: String, stderr: String },
     #[error("unexpected output from `git {args}`: {message}")]
     Output { args: String, message: String },
+    #[error("the repository has no commits yet")]
+    NoCommits,
 }
 
 /// Read and write access to a git repository.
 pub trait Repo {
+    /// The checked-out commit; [`GitError::NoCommits`] on an unborn branch.
     fn head(&self) -> Result<CommitId, GitError>;
+
+    /// Whether the clone is shallow, i.e. lacks part of the history.
+    fn is_shallow(&self) -> Result<bool, GitError>;
 
     /// Name of the checked-out branch, `None` when `HEAD` is detached.
     fn current_branch(&self) -> Result<Option<String>, GitError>;
@@ -60,6 +67,10 @@ pub trait Repo {
 
     /// Whether `ancestor` is reachable from `descendant`; a commit is its own ancestor.
     fn is_ancestor(&self, ancestor: &CommitId, descendant: &CommitId) -> Result<bool, GitError>;
+
+    /// Names of the tags whose commit is reachable from `commit` (including `commit`
+    /// itself), in one pass.
+    fn tags_merged_into(&self, commit: &CommitId) -> Result<HashSet<String>, GitError>;
 
     /// Commits reachable from `include` but not from `exclude` (`exclude..include`),
     /// newest first. `exclude = None` returns the whole history of `include`.
@@ -181,8 +192,23 @@ impl GitCli {
 
 impl Repo for GitCli {
     fn head(&self) -> Result<CommitId, GitError> {
-        let output = self.run(["rev-parse", "--verify", "HEAD^{commit}"])?;
-        Ok(CommitId(output.trim_end().to_owned()))
+        let args = os_args(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]);
+        match self.run_optional(&args)? {
+            Some(output) => Ok(CommitId(output.trim_end().to_owned())),
+            None => Err(GitError::NoCommits),
+        }
+    }
+
+    fn is_shallow(&self) -> Result<bool, GitError> {
+        let args = os_args(["rev-parse", "--is-shallow-repository"]);
+        match self.run(&args)?.trim_end() {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            other => Err(GitError::Output {
+                args: display_args(&args),
+                message: format!("expected `true` or `false`, got `{other}`"),
+            }),
+        }
     }
 
     fn current_branch(&self) -> Result<Option<String>, GitError> {
@@ -254,6 +280,17 @@ impl Repo for GitCli {
             descendant.0.as_str(),
         ]);
         Ok(self.run_optional(&args)?.is_some())
+    }
+
+    fn tags_merged_into(&self, commit: &CommitId) -> Result<HashSet<String>, GitError> {
+        let merged = format!("--merged={commit}");
+        let output = self.run([
+            "for-each-ref",
+            "--format=%(refname:strip=2)",
+            merged.as_str(),
+            "refs/tags",
+        ])?;
+        Ok(output.lines().map(str::to_owned).collect())
     }
 
     fn commits(

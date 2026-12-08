@@ -12,11 +12,15 @@ use std::process::Command;
 
 use tempfile::TempDir;
 
-/// Variables that would point git at another repository or make gregor write CI files.
-const REMOVED_ENV: [&str; 5] = [
+/// Variables that would point git at another repository, inject config, limit
+/// repository discovery, or make gregor write CI files.
+const REMOVED_ENV: [&str; 8] = [
     "GIT_DIR",
     "GIT_WORK_TREE",
     "GIT_INDEX_FILE",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CEILING_DIRECTORIES",
     "GITHUB_OUTPUT",
     "GITHUB_STEP_SUMMARY",
 ];
@@ -30,7 +34,8 @@ fn isolated(command: &mut Command) -> &mut Command {
     command
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("LC_ALL", "C");
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC");
     for key in REMOVED_ENV {
         command.env_remove(key);
     }
@@ -144,9 +149,30 @@ impl TestRepo {
             stderr: String::from_utf8(output.stderr).expect("UTF-8 stderr"),
         }
     }
+
+    /// A `--depth 1` clone of this repository.
+    pub fn shallow_clone(&self) -> TestRepo {
+        let clone = TestRepo {
+            dir: TempDir::new().expect("create temp dir"),
+            clock: Cell::new(self.clock.get()),
+        };
+        let url = format!("file://{}", self.path().display());
+        clone.git(&["clone", "--quiet", "--depth", "1", &url, "."]);
+        clone
+    }
 }
 
-/// Today's date as gregor dates a planned release, for replacing it in snapshots.
+/// Today in UTC, the date gregor (run with `TZ=UTC`) gives a planned release. Take it
+/// before and after a run and pass both to [`redact_today`], so that a run across
+/// midnight still passes.
 pub fn today() -> String {
-    jiff::ZonedDateTime::now().date().to_string()
+    jiff::Timestamp::now()
+        .to_zoned_datetime(jiff::tz::TimeZone::UTC)
+        .date()
+        .to_string()
+}
+
+/// `text` with the dates `before` and `after` (see [`today`]) replaced by `[today]`.
+pub fn redact_today(text: &str, before: &str, after: &str) -> String {
+    text.replace(before, "[today]").replace(after, "[today]")
 }

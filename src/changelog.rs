@@ -1,6 +1,7 @@
 //! Release entries (§7.1 of the plan): what one release contains, which releases
 //! `gregor changelog --all/--since` shows (§7.3), and the Markdown and JSON renderers.
 
+use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use jiff::civil::Date;
@@ -11,6 +12,10 @@ use crate::config::SectionConfig;
 use crate::forge::github::RepoSlug;
 use crate::release::Release;
 use crate::version::ReleaseVersion;
+
+/// ASCII characters that start inline Markdown or HTML (emphasis, links, autolinks,
+/// raw HTML, entities, strikethrough) or escape them. Backticks are handled separately.
+const INLINE_METACHARACTERS: [char; 9] = ['\\', '*', '_', '[', ']', '<', '>', '&', '~'];
 
 /// The release an entry describes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -131,13 +136,14 @@ fn item(change: &Change, breaking_section: bool, web_url: Option<&str>) -> Item 
     }
 }
 
-/// The releases `gregor changelog --all` (`since = None`) or `--since` shows, highest
-/// version first: every reachable release above `since`, except pre-releases
-/// `X.Y.Z-*` whose stable `X.Y.Z` is reachable (collapse, §7.3).
-pub fn select<'a>(releases: &'a [Release], since: Option<&ReleaseVersion>) -> Vec<&'a Release> {
+/// The releases `gregor changelog --all` or `--since` shows, highest version first:
+/// every reachable release whose tag is not in `excluded` (the history of the `--since`
+/// tag), except pre-releases `X.Y.Z-*` whose stable `X.Y.Z` is reachable (collapse,
+/// §7.3).
+pub fn select<'a>(releases: &'a [Release], excluded: &HashSet<String>) -> Vec<&'a Release> {
     let reachable = || releases.iter().filter(|release| release.reachable);
     let mut selected: Vec<&Release> = reachable()
-        .filter(|release| since.is_none_or(|since| release.version > *since))
+        .filter(|release| !excluded.contains(&release.tag))
         .filter(|release| {
             release.version.is_stable()
                 || !reachable().any(|stable| {
@@ -147,6 +153,63 @@ pub fn select<'a>(releases: &'a [Release], since: Option<&ReleaseVersion>) -> Ve
         .collect();
     selected.sort_by(|a, b| b.version.cmp(&a.version));
     selected
+}
+
+/// Escapes commit-derived `text` for inline Markdown, so that it renders literally and
+/// cannot inject HTML: [`INLINE_METACHARACTERS`] and `extra` get a backslash. Balanced
+/// code spans (`` `load()` ``) stay as they are, their content is literal already;
+/// unbalanced backticks are escaped.
+pub fn escape_markdown(text: &str, extra: &[char]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        if c == '`' {
+            let run = backtick_run(rest);
+            match closing_backtick_run(&rest[run..], run) {
+                Some(end) => {
+                    let span = run + end + run;
+                    out.push_str(&rest[..span]);
+                    rest = &rest[span..];
+                }
+                None => {
+                    out.push_str(&"\\`".repeat(run));
+                    rest = &rest[run..];
+                }
+            }
+            continue;
+        }
+        if INLINE_METACHARACTERS.contains(&c) || extra.contains(&c) {
+            out.push('\\');
+        }
+        out.push(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    out
+}
+
+/// Length of the backtick run `text` starts with.
+fn backtick_run(text: &str) -> usize {
+    text.len() - text.trim_start_matches('`').len()
+}
+
+/// Byte offset of the first backtick run of exactly `len` backticks in `text`.
+fn closing_backtick_run(text: &str, len: usize) -> Option<usize> {
+    let mut offset = 0;
+    while let Some(found) = text[offset..].find('`') {
+        let start = offset + found;
+        let run = backtick_run(&text[start..]);
+        if run == len {
+            return Some(start);
+        }
+        offset = start + run;
+    }
+    None
+}
+
+/// Longest run of backticks in `text`, e.g. to pick a code fence that `text` cannot
+/// close.
+pub fn longest_backtick_run(text: &str) -> usize {
+    text.split(|c| c != '`').map(str::len).max().unwrap_or(0)
 }
 
 /// Markdown entries separated by blank lines. Each entry: a `##` heading with version
@@ -169,7 +232,7 @@ fn render_entry(entry: &Entry) -> String {
     // Writing to a String cannot fail.
     let _ = writeln!(out, "## {version} ({})", entry.date);
     for note in &entry.release_notes {
-        let _ = write!(out, "\n### {}\n", note.title);
+        let _ = write!(out, "\n### {}\n", escape_markdown(&note.title, &['#']));
         if let Some(body) = &note.body {
             let _ = write!(out, "\n{body}\n");
         }
@@ -186,13 +249,13 @@ fn render_entry(entry: &Entry) -> String {
     out
 }
 
-/// `* **scope:** description ([#12](…)) ([abc1234](…))`
+/// `* **scope:** description ([#12](…)) ([abc1234](…))`, scope and description escaped.
 fn render_item(item: &Item) -> String {
     let mut line = String::from("* ");
     if let Some(scope) = &item.scope {
-        let _ = write!(line, "**{scope}:** ");
+        let _ = write!(line, "**{}:** ", escape_markdown(scope, &[]));
     }
-    line.push_str(&item.description);
+    line.push_str(&escape_markdown(&item.description, &[]));
     if let Some(number) = item.pull_request {
         let _ = match &item.pull_request_url {
             Some(url) => write!(line, " ([#{number}]({url}))"),
@@ -570,7 +633,7 @@ mod tests {
         ];
 
         assert_eq!(
-            tags(select(&releases, None)),
+            tags(select(&releases, &HashSet::new())),
             ["v1.2.0-alpha.1", "v1.1.0", "v1.0.0"]
         );
     }
@@ -585,24 +648,100 @@ mod tests {
         ];
 
         assert_eq!(
-            tags(select(&releases, None)),
+            tags(select(&releases, &HashSet::new())),
             ["v1.1.0-rc.1", "v1.1.0-beta.1", "v1.0.0"]
         );
     }
 
     #[test]
-    fn select_since_keeps_only_newer_releases() {
+    fn select_leaves_out_excluded_tags_whatever_their_version() {
         let releases = [
-            release("v0.9.0", true),
             release("v1.0.0", true),
-            release("v1.1.0-beta.1", true),
             release("v1.1.0", true),
+            release("v1.0.1", true),
             release("v1.2.0-rc.1", true),
         ];
+        let history_of_v1_1_0 = HashSet::from(["v1.0.0".to_owned(), "v1.1.0".to_owned()]);
 
         assert_eq!(
-            tags(select(&releases, Some(&version("1.0.0")))),
-            ["v1.2.0-rc.1", "v1.1.0"]
+            tags(select(&releases, &history_of_v1_1_0)),
+            ["v1.2.0-rc.1", "v1.0.1"]
+        );
+    }
+
+    #[test]
+    fn escape_markdown_neutralizes_markup_but_keeps_code_spans() {
+        let cases = [
+            (
+                "plain text, (parens) and #12",
+                "plain text, (parens) and #12",
+            ),
+            (
+                "make *all* __the__ [links](x)",
+                r"make \*all\* \_\_the\_\_ \[links\](x)",
+            ),
+            (
+                "<img src=x onerror=alert(1)> &amp;",
+                r"\<img src=x onerror=alert(1)\> \&amp;",
+            ),
+            ("~~gone~~ C:\\path", r"\~\~gone\~\~ C:\\path"),
+            (
+                "keep `load<T>()` and ``a ` b``",
+                "keep `load<T>()` and ``a ` b``",
+            ),
+            ("unbalanced ` and ``x", r"unbalanced \` and \`\`x"),
+        ];
+
+        let results = cases.map(|(text, _)| escape_markdown(text, &[]));
+
+        assert_eq!(results, cases.map(|(_, expected)| expected.to_owned()));
+    }
+
+    #[test]
+    fn markdown_escapes_subject_text_but_not_release_note_bodies() {
+        let version = version("1.1.0");
+        let release = EntryRelease {
+            version: &version,
+            tag: "v1.1.0",
+            date: jiff::civil::date(2024, 5, 1),
+            previous_tag: None,
+        };
+        let changes = [
+            Change {
+                scope: Some("a_b".into()),
+                ..change("c2c2c2c2c2", "feat", "support <script> in `*.md` files")
+            },
+            Change {
+                body: Some("Use **bold** <br> here.".into()),
+                ..change("c1c1c1c1c1", "release-note", "C# support ##")
+            },
+        ];
+
+        let entry = build_entry(
+            &release,
+            &changes,
+            &ChangelogConfig::default().sections,
+            None,
+        );
+
+        insta::assert_snapshot!(render_markdown(&[entry]), @r"
+        ## 1.1.0 (2024-05-01)
+
+        ### C\# support \#\#
+
+        Use **bold** <br> here.
+
+        ### Features
+
+        * **a\_b:** support \<script\> in `*.md` files (c2c2c2c)
+        ");
+    }
+
+    #[test]
+    fn longest_backtick_run_counts_consecutive_backticks() {
+        assert_eq!(
+            ["no ticks", "a `b` c", "```kotlin\n``x``"].map(longest_backtick_run),
+            [0, 1, 3]
         );
     }
 }

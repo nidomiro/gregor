@@ -2,27 +2,31 @@
 //! the commits around them. Connects [`Repo`] to the pure planner and to release
 //! entries; prints nothing.
 
+use std::collections::HashSet;
 use std::fmt;
 
 use jiff::civil::Date;
 
 use crate::changelog::{self, Entry, EntryRelease};
 use crate::commits::{Change, CommitId, ParsedCommit, RawCommit, parse_commit};
-use crate::config::Config;
+use crate::config::{Config, branch_matcher};
 use crate::forge::github::RepoSlug;
 use crate::git::{GitError, Repo};
 use crate::planner::{self, PlanError, PlanInput, PlanOutcome, ReleasePlan, ReleaseRequest};
 use crate::release::{Release, TagParseError};
-use crate::version::{Bump, Channel};
+use crate::version::{Bump, Channel, Channels};
 
 /// Remote whose URL decides the GitHub repository for links.
 const REMOTE: &str = "origin";
 
-/// Something gregor skipped while reading the repository.
+/// Something gregor skipped or found suspicious while reading the repository.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContextWarning {
     /// A tag that matches the tag template but carries no release version.
     InvalidTag { tag: String, version: String },
+    /// Release tags exist, but none is reachable from `HEAD`, so versioning starts over
+    /// from `release.initial-version`.
+    NoReachableRelease { count: usize },
 }
 
 impl fmt::Display for ContextWarning {
@@ -32,6 +36,11 @@ impl fmt::Display for ContextWarning {
                 f,
                 "ignoring tag `{tag}`: it matches the tag template, but `{version}` is not \
                  `major.minor.patch` or `major.minor.patch-<channel>.<n>` with a configured channel"
+            ),
+            ContextWarning::NoReachableRelease { count } => write!(
+                f,
+                "{count} tag(s) match the tag template, but none is reachable from HEAD; \
+                 versions start over at release.initial-version"
             ),
         }
     }
@@ -48,6 +57,11 @@ pub struct ReleaseBranch {
 pub enum ContextError {
     #[error(transparent)]
     Git(#[from] GitError),
+    #[error(
+        "the repository is a shallow clone; gregor needs the full history and all tags \
+         (run `git fetch --unshallow --tags`, or use `actions/checkout` with `fetch-depth: 0`)"
+    )]
+    ShallowClone,
     #[error(
         "HEAD is detached; releases are only made from a branch matching release.branches ({})",
         Patterns(.patterns)
@@ -67,8 +81,10 @@ pub enum ContextError {
     UnknownChannel { name: String, known: Vec<String> },
     #[error(transparent)]
     Plan(#[from] PlanError),
-    #[error("`{0}` is not a release tag: no tag of that name matches the tag template")]
-    UnknownTag(String),
+    #[error("tag `{0}` does not exist")]
+    TagNotFound(String),
+    #[error("tag `{tag}` is not a release: it does not match the tag template `{template}`")]
+    TagNotRelease { tag: String, template: String },
     #[error("release tag `{0}` is not reachable from HEAD")]
     UnreachableTag(String),
 }
@@ -93,7 +109,10 @@ impl fmt::Display for Patterns<'_> {
 pub struct Context<'a, R> {
     repo: &'a R,
     config: &'a Config,
+    channels: Channels,
     head: CommitId,
+    /// Names of all tags, release or not.
+    tag_names: HashSet<String>,
     releases: Vec<Release>,
     warnings: Vec<ContextWarning>,
     github: Option<RepoSlug>,
@@ -101,20 +120,26 @@ pub struct Context<'a, R> {
 
 impl<'a, R: Repo> Context<'a, R> {
     /// Reads `HEAD`, all releases (tags matching the tag template, `reachable` relative
-    /// to `HEAD`), and the GitHub repository of the `origin` remote. Tags that do not
-    /// match the template are ignored; matching tags with an invalid version become
-    /// warnings. A missing or non-GitHub `origin` only means entries carry no links.
+    /// to `HEAD`), and the GitHub repository of the `origin` remote. Fails on a
+    /// repository without commits and on a shallow clone. Tags that do not match the
+    /// template are ignored; matching tags with an invalid version become warnings. A
+    /// missing or non-GitHub `origin` only means entries carry no links.
     pub fn load(repo: &'a R, config: &'a Config) -> Result<Self, ContextError> {
         let head = repo.head()?;
+        if repo.is_shallow()? {
+            return Err(ContextError::ShallowClone);
+        }
         let template = config.tag_template();
         let channels = config.channels();
+        let reachable = repo.tags_merged_into(&head)?;
+        let mut tag_names = HashSet::new();
         let mut releases = Vec::new();
         let mut warnings = Vec::new();
         for tag in repo.tags()? {
             match template.parse(&tag.name, &channels) {
                 Ok(version) => releases.push(Release {
-                    reachable: repo.is_ancestor(&tag.commit, &head)?,
-                    tag: tag.name,
+                    reachable: reachable.contains(&tag.name),
+                    tag: tag.name.clone(),
                     version,
                     commit: tag.commit,
                 }),
@@ -123,6 +148,12 @@ impl<'a, R: Repo> Context<'a, R> {
                     warnings.push(ContextWarning::InvalidTag { tag, version });
                 }
             }
+            tag_names.insert(tag.name);
+        }
+        if !releases.is_empty() && !releases.iter().any(|release| release.reachable) {
+            warnings.push(ContextWarning::NoReachableRelease {
+                count: releases.len(),
+            });
         }
         let github = repo
             .remote_url(REMOTE)?
@@ -130,7 +161,9 @@ impl<'a, R: Repo> Context<'a, R> {
         Ok(Self {
             repo,
             config,
+            channels,
             head,
+            tag_names,
             releases,
             warnings,
             github,
@@ -165,10 +198,7 @@ impl<'a, R: Repo> Context<'a, R> {
             });
         };
         for branch in branches {
-            if globset::Glob::new(&branch.pattern)?
-                .compile_matcher()
-                .is_match(&name)
-            {
+            if branch_matcher(&branch.pattern)?.is_match(&name) {
                 return Ok(ReleaseBranch {
                     name,
                     max_bump: branch.max_bump,
@@ -188,12 +218,13 @@ impl<'a, R: Repo> Context<'a, R> {
         channel: &str,
         release_as: Option<semver::Version>,
     ) -> Result<PlanOutcome, ContextError> {
-        let channels = self.config.channels();
-        let channel = channels
+        let channel = self
+            .channels
             .parse(channel)
             .ok_or_else(|| ContextError::UnknownChannel {
                 name: channel.to_owned(),
-                known: channels
+                known: self
+                    .channels
                     .pre_releases()
                     .iter()
                     .cloned()
@@ -201,7 +232,7 @@ impl<'a, R: Repo> Context<'a, R> {
                     .collect(),
             })?;
         let branch = self.release_branch()?;
-        let anchors = planner::anchors(&self.releases, &channel, &channels);
+        let anchors = planner::anchors(&self.releases, &channel, &self.channels);
         let since_stable = self.commits_since(anchors.stable.as_ref(), &self.head)?;
         let since_baseline = if anchors.baseline == anchors.stable {
             since_stable.clone()
@@ -238,25 +269,19 @@ impl<'a, R: Repo> Context<'a, R> {
     }
 
     /// Entries of the released versions reachable from `HEAD`, highest first, collapsed
-    /// (§7.3); with `since`, only releases newer than that tag. Each entry covers the
-    /// commits of its own §3.2 range and is dated by the tagged commit.
+    /// (§7.3). With `since`, releases contained in that tag's history (the tag itself
+    /// included) are left out, so a hotfix merged after the tag still shows up. Each
+    /// entry covers the commits of its own §3.2 range and is dated by the tagged commit.
     pub fn released_entries(&self, since: Option<&str>) -> Result<Vec<Entry>, ContextError> {
-        let since = match since {
-            None => None,
+        let excluded = match since {
+            None => HashSet::new(),
             Some(tag) => {
-                let release = self
-                    .releases
-                    .iter()
-                    .find(|release| release.tag == tag)
-                    .ok_or_else(|| ContextError::UnknownTag(tag.to_owned()))?;
-                if !release.reachable {
-                    return Err(ContextError::UnreachableTag(tag.to_owned()));
-                }
-                Some(&release.version)
+                let since = self.since_release(tag)?;
+                self.repo.tags_merged_into(&since.commit)?
             }
         };
         let mut entries = Vec::new();
-        for release in changelog::select(&self.releases, since) {
+        for release in changelog::select(&self.releases, &excluded) {
             let baseline = self.baseline_of(release)?;
             let commits = self.commits_since(baseline, &release.commit)?;
             entries.push(changelog::build_entry(
@@ -274,18 +299,35 @@ impl<'a, R: Repo> Context<'a, R> {
         Ok(entries)
     }
 
+    /// The reachable release tagged `tag`.
+    fn since_release(&self, tag: &str) -> Result<&Release, ContextError> {
+        let Some(release) = self.releases.iter().find(|release| release.tag == tag) else {
+            return Err(if self.tag_names.contains(tag) {
+                ContextError::TagNotRelease {
+                    tag: tag.to_owned(),
+                    template: self.config.release.tag_template.clone(),
+                }
+            } else {
+                ContextError::TagNotFound(tag.to_owned())
+            });
+        };
+        if !release.reachable {
+            return Err(ContextError::UnreachableTag(tag.to_owned()));
+        }
+        Ok(release)
+    }
+
     /// Baseline of an existing release (§3.2 applied at its commit): the highest lower
     /// release reachable from its commit whose channel ranks at least as high.
     fn baseline_of(&self, release: &Release) -> Result<Option<&Release>, ContextError> {
-        let channels = self.config.channels();
-        let rank = channels.rank(&release.version.channel());
+        let rank = self.channels.rank(&release.version.channel());
         let mut candidates: Vec<&Release> = self
             .releases
             .iter()
             .filter(|other| {
                 other.reachable
                     && other.version < release.version
-                    && channels.rank(&other.version.channel()) >= rank
+                    && self.channels.rank(&other.version.channel()) >= rank
             })
             .collect();
         candidates.sort_by(|a, b| b.version.cmp(&a.version));

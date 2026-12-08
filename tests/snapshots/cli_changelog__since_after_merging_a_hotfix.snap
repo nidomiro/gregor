@@ -1,0 +1,9 @@
+---
+source: tests/cli_changelog.rs
+expression: since.stdout
+---
+## 1.0.1 (2024-01-15)
+
+### Bug Fixes
+
+* keep the key order (5f63c03)

@@ -3,7 +3,7 @@
 mod support;
 
 use pretty_assertions::assert_eq;
-use support::{Run, TestRepo, today};
+use support::{Run, TestRepo, redact_today, today};
 
 const CONFIG: &str = r#"[release]
 pre-release-channels = ["alpha", "beta", "rc"]
@@ -50,7 +50,9 @@ fn fresh_line() -> TestRepo {
 fn plan_rc_on_a_fresh_line() {
     let repo = fresh_line();
 
+    let before = today();
     let run = repo.gregor(&["plan", "--channel", "rc"]);
+    let after = today();
 
     let head = repo.head();
     let wip = repo.git(&["rev-parse", "--short=7", "HEAD~1"]);
@@ -64,24 +66,20 @@ fn plan_rc_on_a_fresh_line() {
             )
         )
     );
-    insta::assert_snapshot!(
-        run.stdout
-            .replace(&today(), "[today]")
-            .replace(&head, "[head]")
-    );
+    insta::assert_snapshot!(redact_today(&run.stdout, &before, &after).replace(&head, "[head]"));
 }
 
 #[test]
 fn plan_as_json() {
     let repo = fresh_line();
 
+    let before = today();
     let run = repo.gregor(&["plan", "--channel", "rc", "--output", "json"]);
+    let after = today();
 
     assert_eq!(run.code, 0);
     insta::assert_snapshot!(
-        run.stdout
-            .replace(&today(), "[today]")
-            .replace(&repo.head(), "[head]")
+        redact_today(&run.stdout, &before, &after).replace(&repo.head(), "[head]")
     );
 }
 
@@ -167,6 +165,7 @@ fn writes_github_actions_outputs_and_job_summary() {
     let output = ci.path().join("output");
     let summary = ci.path().join("summary");
 
+    let before = today();
     let run = repo.gregor_with_env(
         &["plan", "--channel", "rc"],
         &[
@@ -174,6 +173,7 @@ fn writes_github_actions_outputs_and_job_summary() {
             ("GITHUB_STEP_SUMMARY", &summary),
         ],
     );
+    let after = today();
 
     let head = repo.head();
     assert_eq!(
@@ -183,12 +183,8 @@ fn writes_github_actions_outputs_and_job_summary() {
             format!("release_planned=true\nversion=1.2.0-rc.1\ntag=v1.2.0-rc.1\nsha={head}\n")
         )
     );
-    insta::assert_snapshot!(
-        std::fs::read_to_string(&summary)
-            .expect("summary")
-            .replace(&today(), "[today]")
-            .replace(&head, "[head]")
-    );
+    let summary = std::fs::read_to_string(&summary).expect("summary");
+    insta::assert_snapshot!(redact_today(&summary, &before, &after).replace(&head, "[head]"));
 }
 
 #[test]
@@ -217,6 +213,46 @@ fn github_actions_outputs_when_nothing_is_planned() {
             0,
             "release_planned=false\n".to_owned(),
             "# Release plan\n\nNothing to release in channel `stable`.\n".to_owned()
+        )
+    );
+}
+
+#[test]
+fn the_first_matching_branch_pattern_applies() {
+    let repo = TestRepo::new();
+    repo.commit_file(
+        "gregor.toml",
+        r#"[[release.branches]]
+pattern = "main"
+
+[[release.branches]]
+pattern = "release/*"
+max-bump = "patch"
+
+[[release.branches]]
+pattern = "release/**"
+"#,
+        "chore: set up gregor",
+    );
+    repo.tag("v1.0.0");
+    repo.git(&["switch", "--quiet", "--create", "release/1.0"]);
+    repo.commit("feat: batch loading");
+    let first_match = repo.gregor(&["plan"]);
+    repo.git(&["switch", "--quiet", "--create", "release/team/1.0"]);
+    let nested = repo.gregor(&["plan"]);
+
+    assert_eq!(
+        (first_match, nested.code, nested.stdout.lines().next()),
+        (
+            Run {
+                code: 1,
+                stdout: String::new(),
+                stderr: "error: the commits require a minor bump, but this branch allows at \
+                         most patch\n"
+                    .into(),
+            },
+            0,
+            Some("Version:         1.1.0")
         )
     );
 }

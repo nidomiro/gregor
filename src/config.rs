@@ -72,6 +72,15 @@ pub struct BranchConfig {
     pub max_bump: Option<Bump>,
 }
 
+/// Matcher for a [`BranchConfig::pattern`]. `*` and `?` do not match `/`, so `release/*`
+/// matches `release/1.x` but not `release/a/b`; `**` matches across `/`.
+pub fn branch_matcher(pattern: &str) -> Result<globset::GlobMatcher, globset::Error> {
+    Ok(globset::GlobBuilder::new(pattern)
+        .literal_separator(true)
+        .build()?
+        .compile_matcher())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields, default)]
 pub struct CommitsConfig {
@@ -428,7 +437,7 @@ impl Config {
             problems.push(ConfigProblem::NoBranches);
         }
         for branch in &release.branches {
-            if let Err(error) = globset::Glob::new(&branch.pattern) {
+            if let Err(error) = branch_matcher(&branch.pattern) {
                 problems.push(ConfigProblem::BranchPattern {
                     pattern: branch.pattern.clone(),
                     message: error.kind().to_string(),
@@ -821,5 +830,22 @@ mod tests {
                 Err(other) => panic!("unexpected error {other}"),
             });
         assert_eq!(results, cases.map(|(_, expected)| expected));
+    }
+
+    #[test]
+    fn branch_patterns_do_not_match_across_slashes() {
+        let cases = [
+            ("release/*", "release/1.x", true),
+            ("release/*", "release/a/b", false),
+            ("release/**", "release/a/b", true),
+            ("*", "main", true),
+            ("*", "feature/x", false),
+            ("*.x", "1.x", true),
+        ];
+
+        let results =
+            cases.map(|(pattern, branch, _)| branch_matcher(pattern).unwrap().is_match(branch));
+
+        assert_eq!(results, cases.map(|(_, _, expected)| expected));
     }
 }

@@ -142,47 +142,62 @@ fn text_ref(release: Option<&ReleaseRef>) -> String {
 
 /// Plan as Markdown, used for the GitHub Actions job summary.
 pub fn render_plan_markdown(report: &PlanReport) -> String {
-    let Some(release) = &report.release else {
-        return format!(
-            "# Release plan\n\nNothing to release in channel `{}`.\n",
-            report.channel
-        );
-    };
     let mut out = String::new();
-    let _ = writeln!(out, "# Release plan: {}\n", release.tag);
-    out.push_str("| | |\n|---|---|\n");
-    let row = |out: &mut String, label: &str, value: &str| {
-        let _ = writeln!(out, "| {label} | {value} |");
-    };
-    row(&mut out, "Version", &format!("`{}`", release.version));
-    row(&mut out, "Tag", &format!("`{}`", release.tag));
-    row(&mut out, "Channel", &report.channel);
-    row(&mut out, "Bump", &release.bump.to_string());
-    row(
-        &mut out,
-        "Previous stable",
-        &markdown_ref(release.previous_stable.as_ref()),
-    );
-    row(
-        &mut out,
-        "Baseline",
-        &markdown_ref(release.baseline.as_ref()),
-    );
-    row(&mut out, "Commit", &format!("`{}`", report.sha));
+    match &report.release {
+        None => {
+            let _ = writeln!(
+                out,
+                "# Release plan\n\nNothing to release in channel `{}`.",
+                report.channel
+            );
+        }
+        Some(release) => {
+            let _ = writeln!(out, "# Release plan: {}\n", release.tag);
+            out.push_str("| | |\n|---|---|\n");
+            let row = |out: &mut String, label: &str, value: &str| {
+                let _ = writeln!(out, "| {label} | {value} |");
+            };
+            row(&mut out, "Version", &format!("`{}`", release.version));
+            row(&mut out, "Tag", &format!("`{}`", release.tag));
+            row(&mut out, "Channel", &report.channel);
+            row(&mut out, "Bump", &release.bump.to_string());
+            row(
+                &mut out,
+                "Previous stable",
+                &markdown_ref(release.previous_stable.as_ref()),
+            );
+            row(
+                &mut out,
+                "Baseline",
+                &markdown_ref(release.baseline.as_ref()),
+            );
+            row(&mut out, "Commit", &format!("`{}`", report.sha));
+        }
+    }
 
     if !report.warnings.is_empty() {
         out.push_str("\n## Warnings\n\n");
         for warning in &report.warnings {
-            let _ = writeln!(out, "* {warning}");
+            let _ = writeln!(out, "* {}", changelog::escape_markdown(warning, &[]));
         }
     }
 
+    let Some(release) = &report.release else {
+        return out;
+    };
     out.push_str("\n## File changes\n\n");
     if release.file_changes.is_empty() {
         out.push_str("None.\n");
     }
     for change in &release.file_changes {
-        let _ = write!(out, "```diff\n{}```\n", change.diff);
+        // A fence longer than any backtick run in the diff cannot be closed by it.
+        let fence = "`".repeat(changelog::longest_backtick_run(&change.diff).max(2) + 1);
+        let newline = if change.diff.ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
+        let _ = write!(out, "{fence}diff\n{}{newline}{fence}\n", change.diff);
     }
 
     out.push('\n');
@@ -369,6 +384,61 @@ mod tests {
                 "Nothing to release in channel `stable`.\n".to_owned(),
                 "# Release plan\n\nNothing to release in channel `stable`.\n".to_owned()
             )
+        );
+    }
+
+    #[test]
+    fn summary_shows_escaped_warnings_also_when_nothing_is_planned() {
+        let report = PlanReport {
+            release_planned: false,
+            channel: "stable".into(),
+            sha: "0123456789abcdef".into(),
+            release: None,
+            warnings: vec![
+                "commit 1234567 is not a Conventional Commit and is left out of version and \
+                 changelog: <b>WIP</b>"
+                    .into(),
+            ],
+        };
+
+        insta::assert_snapshot!(render_plan_markdown(&report), @r"
+        # Release plan
+
+        Nothing to release in channel `stable`.
+
+        ## Warnings
+
+        * commit 1234567 is not a Conventional Commit and is left out of version and changelog: \<b\>WIP\</b\>
+        ");
+    }
+
+    #[test]
+    fn summary_diff_fence_is_longer_than_backtick_runs_in_the_diff() {
+        let mut report = planned();
+        if let Some(release) = &mut report.release {
+            release.file_changes = vec![FileDiff::from(&FileChange {
+                path: PathBuf::from("README.md"),
+                before: "````kotlin\nwidget:1.0.0\n````\n".into(),
+                after: "````kotlin\nwidget:1.1.0\n````\n".into(),
+            })];
+        }
+
+        let summary = render_plan_markdown(&report);
+
+        let start = summary.find("## File changes").unwrap();
+        let end = summary.find("## 1.1.0-rc.1").unwrap();
+        assert_eq!(
+            &summary[start..end],
+            "## File changes\n\n\
+             `````diff\n\
+             --- a/README.md\n\
+             +++ b/README.md\n\
+             @@ -1,3 +1,3 @@\n \
+             ````kotlin\n\
+             -widget:1.0.0\n\
+             +widget:1.1.0\n \
+             ````\n\
+             `````\n\n"
         );
     }
 

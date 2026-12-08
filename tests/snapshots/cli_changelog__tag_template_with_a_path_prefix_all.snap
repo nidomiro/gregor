@@ -1,0 +1,15 @@
+---
+source: tests/cli_changelog.rs
+expression: all.stdout
+---
+## 1.0.1 (2024-01-13)
+
+### Bug Fixes
+
+* keep the key order (0caed43)
+
+## 1.0.0 (2024-01-10)
+
+### Features
+
+* load single keys (112793b)

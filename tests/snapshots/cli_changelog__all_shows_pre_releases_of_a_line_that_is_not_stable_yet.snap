@@ -2,14 +2,34 @@
 source: tests/cli_changelog.rs
 expression: run.stdout
 ---
-## [1.2.0-alpha.2](https://github.com/acme/widget/compare/v1.2.0-alpha.1...v1.2.0-alpha.2) (2024-01-25)
-
-### Bug Fixes
-
-* flush the stream ([0301f1e](https://github.com/acme/widget/commit/0301f1ee4094918adb540feb37376c11bf6072be))
-
-## [1.2.0-alpha.1](https://github.com/acme/widget/compare/v1.1.0...v1.2.0-alpha.1) (2024-01-23)
+## 1.1.0-rc.1 (2024-01-16)
 
 ### Features
 
-* stream results ([6be2a72](https://github.com/acme/widget/commit/6be2a72b63db37912fd07c3df43ca9d39525c846))
+* batch loading (55d79be)
+
+### Bug Fixes
+
+* keep the key order (192a88f)
+
+### Performance
+
+* cache lookups (27c76e9)
+
+## 1.1.0-beta.2 (2024-01-14)
+
+### Bug Fixes
+
+* keep the key order (192a88f)
+
+## 1.1.0-beta.1 (2024-01-12)
+
+### Features
+
+* batch loading (55d79be)
+
+## 1.0.0 (2024-01-10)
+
+### Features
+
+* load single keys (1eaaba4)

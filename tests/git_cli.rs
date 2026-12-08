@@ -835,3 +835,60 @@ fn commit_date_is_the_committer_date_in_the_committer_time_zone() {
 
     assert_eq!(date, jiff::civil::date(2024, 3, 1));
 }
+
+#[test]
+fn head_of_a_repository_without_commits_is_no_commits() {
+    let repo = TestRepo::new();
+
+    let error = repo.cli().head().expect_err("unborn branch");
+
+    assert!(
+        matches!(error, GitError::NoCommits),
+        "unexpected error: {error:?}"
+    );
+}
+
+#[test]
+fn is_shallow_detects_shallow_clones() {
+    let origin = TestRepo::new();
+    origin.commit("feat: first");
+    origin.commit("feat: second");
+    let shallow = TestRepo::empty();
+    let url = format!("file://{}", origin.path_str());
+    shallow.git(&["clone", "--quiet", "--depth", "1", &url, "."]);
+
+    let result = (
+        origin.cli().is_shallow().expect("origin"),
+        shallow.cli().is_shallow().expect("shallow clone"),
+    );
+
+    assert_eq!(result, (false, true));
+}
+
+#[test]
+fn tags_merged_into_lists_lightweight_and_annotated_tags_reachable_from_a_commit() {
+    let repo = TestRepo::new();
+    let first = repo.commit("feat: first");
+    repo.git(&["tag", "v1.0.0"]);
+    repo.git(&["tag", "--annotate", "--message", "app", "app/v1.0.0"]);
+    let second = repo.commit("feat: second");
+    repo.git(&["tag", "--annotate", "--message", "Release 1.1.0", "v1.1.0"]);
+    repo.git(&["checkout", "--quiet", "-b", "side", &first.0]);
+    repo.commit("fix: side");
+    repo.git(&["tag", "v1.0.1"]);
+    let cli = repo.cli();
+
+    let result = (
+        cli.tags_merged_into(&first).expect("merged into first"),
+        cli.tags_merged_into(&second).expect("merged into second"),
+    );
+
+    let set = |tags: &[&str]| tags.iter().map(|t| (*t).to_owned()).collect();
+    assert_eq!(
+        result,
+        (
+            set(&["app/v1.0.0", "v1.0.0"]),
+            set(&["app/v1.0.0", "v1.0.0", "v1.1.0"])
+        )
+    );
+}

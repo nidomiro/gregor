@@ -117,14 +117,16 @@ fn plan(cli: &Cli, args: &ReleaseArgs) -> anyhow::Result<()> {
         release,
         warnings,
     };
-    match cli.output.unwrap_or(OutputFormat::Text) {
-        OutputFormat::Text => print!("{}", report::render_plan_text(&report)),
-        OutputFormat::Markdown => print!("{}", report::render_plan_markdown(&report)),
-        OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
-    }
+    let stdout = match cli.output.unwrap_or(OutputFormat::Text) {
+        OutputFormat::Text => report::render_plan_text(&report),
+        OutputFormat::Markdown => report::render_plan_markdown(&report),
+        OutputFormat::Json => format!("{}\n", serde_json::to_string_pretty(&report)?),
+    };
+    // CI files first: when writing them fails, nothing reads as a successful plan.
     let actions = GitHubActions::from_env();
     actions.write_outputs(&ci::plan_outputs(&report))?;
     actions.write_summary(&report::render_plan_markdown(&report))?;
+    print!("{stdout}");
     Ok(())
 }
 
@@ -174,13 +176,16 @@ fn changelog(cli: &Cli, args: &ChangelogArgs) -> anyhow::Result<()> {
     let (repo, config) = open(cli)?;
     let context = load_context(cli, &repo, &config)?;
     let mut warnings: Vec<String> = context.warnings().iter().map(ToString::to_string).collect();
+    let mut notice = None;
     let entries = if args.all || args.since.is_some() {
         let entries = context.released_entries(args.since.as_deref())?;
         if entries.is_empty() {
-            match &args.since {
-                Some(tag) => eprintln!("No releases after `{tag}` are reachable from HEAD."),
-                None => eprintln!("No releases are reachable from HEAD."),
-            }
+            notice = Some(match &args.since {
+                Some(tag) => {
+                    format!("No releases outside the history of `{tag}` are reachable from HEAD.")
+                }
+                None => "No releases are reachable from HEAD.".to_owned(),
+            });
         }
         entries
     } else {
@@ -190,12 +195,15 @@ fn changelog(cli: &Cli, args: &ChangelogArgs) -> anyhow::Result<()> {
                 vec![context.planned_entry(&plan, today())]
             }
             PlanOutcome::NothingToRelease => {
-                eprintln!("Nothing to release in channel `{}`.", args.channel);
+                notice = Some(format!("Nothing to release in channel `{}`.", args.channel));
                 Vec::new()
             }
         }
     };
     print_warnings(&warnings);
+    if let Some(notice) = notice {
+        eprintln!("{notice}");
+    }
     match cli.output.unwrap_or(OutputFormat::Markdown) {
         OutputFormat::Text | OutputFormat::Markdown => {
             print!("{}", changelog::render_markdown(&entries));

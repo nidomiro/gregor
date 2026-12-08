@@ -1,0 +1,21 @@
+---
+source: tests/cli_changelog.rs
+expression: all.stdout
+---
+## 1.1.0 (2024-01-12)
+
+### Features
+
+* batch loading (55d79be)
+
+## 1.0.1 (2024-01-15)
+
+### Bug Fixes
+
+* keep the key order (5f63c03)
+
+## 1.0.0 (2024-01-10)
+
+### Features
+
+* load single keys (1eaaba4)

@@ -124,7 +124,9 @@ initial-version      = "0.1.0"
 pre-release-channels = ["alpha", "beta", "rc"]    # ascending rank
 breaking-below-1     = "minor"                    # major | minor
 
-# gregor refuses to release from branches not matching any pattern
+# gregor refuses to release from branches not matching any pattern; the first
+# matching pattern applies. `*` does not match `/` (`release/*` matches `release/1.x`,
+# not `release/a/b`); `**` does.
 [[release.branches]]
 pattern = "main"
 
@@ -255,11 +257,11 @@ git commit --allow-empty -m "release-note: New batching API" -m "Markdown body โ
 
 ### 7.3 `gregor changelog`
 
-| Invocation                        | Output                                                     |
-|-----------------------------------|------------------------------------------------------------|
-| `gregor changelog`                | entry for the next, unreleased version (like `plan`)        |
-| `gregor changelog --all`          | entries for every release reachable from `HEAD`             |
-| `gregor changelog --since v1.0.0` | entries for every reachable release newer than `v1.0.0`     |
+| Invocation                        | Output                                                              |
+|-----------------------------------|---------------------------------------------------------------------|
+| `gregor changelog`                | entry for the next, unreleased version (like `plan`)                 |
+| `gregor changelog --all`          | entries for every release reachable from `HEAD`                      |
+| `gregor changelog --since v1.0.0` | entries for every reachable release not contained in `v1.0.0`'s history |
 
 - Entries are sorted by SemVer, descending, with each entry's commits taken from its
   ยง3.2 range.
@@ -269,7 +271,10 @@ git commit --allow-empty -m "release-note: New batching API" -m "Markdown body โ
   the right place automatically.
 - `--output markdown|json`, written to stdout. CI can generate a `CHANGELOG.md` for
   artifacts (jar, docs site) without committing it.
-- `--since` takes a tag. An unknown or unreachable tag is an error.
+- `--since` takes a tag. An unknown or unreachable tag, or a tag that does not match the
+  tag template, is an error. The selection follows ancestry, not SemVer: a hotfix
+  `1.0.1` merged into `main` after `v1.1.0` is not in `v1.1.0`'s history, so
+  `--since v1.1.0` shows it.
 
 ## 8. Release flow
 
