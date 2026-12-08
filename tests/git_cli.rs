@@ -789,6 +789,99 @@ fn remote_tag_resolves_annotated_and_lightweight_tags_and_absent_ones() {
 }
 
 #[test]
+fn remote_tag_asks_the_push_url() {
+    let (repo, origin) = repo_with_origin();
+    let initial = repo.rev_parse("HEAD");
+    repo.git(&["tag", "v1.0.0"]);
+    repo.git(&["push", "--quiet", "origin", "v1.0.0"]);
+    let missing = repo.path().join("no-such-repository");
+    repo.git(&[
+        "remote",
+        "set-url",
+        "origin",
+        &missing.display().to_string(),
+    ]);
+    repo.git(&["remote", "set-url", "--push", "origin", origin.path_str()]);
+
+    let tag = repo
+        .cli()
+        .remote_tag("origin", "v1.0.0")
+        .expect("ls-remote");
+
+    assert_eq!(tag, Some(initial));
+}
+
+#[test]
+fn delete_tag_removes_only_the_local_tag() {
+    let (repo, origin) = repo_with_origin();
+    let initial = repo.rev_parse("HEAD");
+    repo.git(&["tag", "--annotate", "--message", "Release 1.0.0", "v1.0.0"]);
+    repo.git(&["push", "--quiet", "origin", "v1.0.0"]);
+
+    repo.cli().delete_tag("v1.0.0").expect("delete tag");
+
+    assert_eq!(
+        (
+            repo.resolve("refs/tags/v1.0.0"),
+            origin.resolve("refs/tags/v1.0.0")
+        ),
+        (None, Some(initial))
+    );
+}
+
+#[test]
+fn reset_keep_moves_the_branch_and_keeps_unrelated_changes() {
+    let repo = TestRepo::new();
+    fs::write(repo.path().join("version.txt"), "1.0.0\n").expect("write");
+    repo.git(&["add", "version.txt"]);
+    let original = repo.commit("feat: first");
+    fs::write(repo.path().join("version.txt"), "1.1.0\n").expect("write");
+    repo.git(&["add", "version.txt"]);
+    repo.commit("chore(release): v1.1.0");
+    fs::write(repo.path().join("notes.txt"), "untracked\n").expect("write");
+
+    repo.cli().reset_keep(&original).expect("reset");
+
+    assert_eq!(
+        (
+            repo.rev_parse("HEAD"),
+            repo.git(&["symbolic-ref", "HEAD"]),
+            fs::read_to_string(repo.path().join("version.txt")).expect("read"),
+            repo.git(&["status", "--porcelain"]),
+        ),
+        (
+            original,
+            "refs/heads/main".to_owned(),
+            "1.0.0\n".to_owned(),
+            "?? notes.txt".to_owned(),
+        )
+    );
+}
+
+#[test]
+fn reset_keep_refuses_to_discard_local_changes() {
+    let repo = TestRepo::new();
+    fs::write(repo.path().join("version.txt"), "1.0.0\n").expect("write");
+    repo.git(&["add", "version.txt"]);
+    let original = repo.commit("feat: first");
+    fs::write(repo.path().join("version.txt"), "1.1.0\n").expect("write");
+    repo.git(&["add", "version.txt"]);
+    let release = repo.commit("chore(release): v1.1.0");
+    fs::write(repo.path().join("version.txt"), "edited\n").expect("write");
+
+    let result = repo.cli().reset_keep(&original);
+
+    assert_eq!(
+        (
+            matches!(result, Err(GitError::Command { .. })),
+            repo.rev_parse("HEAD"),
+            fs::read_to_string(repo.path().join("version.txt")).expect("read"),
+        ),
+        (true, release, "edited\n".to_owned())
+    );
+}
+
+#[test]
 fn remote_url_returns_the_configured_url() {
     let repo = TestRepo::new();
     repo.git(&[

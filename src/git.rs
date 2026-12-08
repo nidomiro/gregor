@@ -94,6 +94,13 @@ pub trait Repo {
         message: &str,
     ) -> Result<(), GitError>;
 
+    /// Deletes the local tag `name`.
+    fn delete_tag(&self, name: &str) -> Result<(), GitError>;
+
+    /// `git reset --keep <commit>`: moves the current branch and the working tree to
+    /// `commit`; fails instead of discarding local changes.
+    fn reset_keep(&self, commit: &CommitId) -> Result<(), GitError>;
+
     /// `git push --atomic <remote> [HEAD:refs/heads/<branch>] refs/tags/<tag>`.
     /// Without `branch`, only the tag is pushed. A refused push is
     /// `Ok(PushOutcome::Rejected)`; failing to reach the remote is an error.
@@ -104,11 +111,12 @@ pub trait Repo {
         tag: &str,
     ) -> Result<PushOutcome, GitError>;
 
-    /// Commit `tag` points to on `remote` (peeled), `None` if the remote lacks it.
+    /// Commit `tag` points to on `remote` (peeled), `None` if the remote lacks it. Asks
+    /// the remote's push URL, where [`Repo::push_atomic`] pushes to.
     fn remote_tag(&self, remote: &str, tag: &str) -> Result<Option<CommitId>, GitError>;
 
-    /// URL of `remote` with `insteadOf` rewrites applied, `None` if there is no such
-    /// remote.
+    /// Fetch URL of `remote` with `insteadOf` rewrites applied, `None` if there is no
+    /// such remote.
     fn remote_url(&self, remote: &str) -> Result<Option<String>, GitError>;
 }
 
@@ -187,6 +195,23 @@ impl GitCli {
             return Ok(None);
         }
         Err(command_error(args, &output))
+    }
+
+    /// `git remote get-url [options] -- <remote>`, `None` if there is no such remote.
+    fn configured_remote_url(
+        &self,
+        remote: &str,
+        options: &[&str],
+    ) -> Result<Option<String>, GitError> {
+        let remotes = self.run(["remote"])?;
+        if !remotes.lines().any(|name| name == remote) {
+            return Ok(None);
+        }
+        let mut args = os_args(["remote", "get-url"]);
+        args.extend(os_args(options));
+        args.extend(os_args(["--", remote]));
+        let output = self.run(args)?;
+        Ok(Some(output.trim_end().to_owned()))
     }
 }
 
@@ -394,6 +419,16 @@ impl Repo for GitCli {
         Ok(())
     }
 
+    fn delete_tag(&self, name: &str) -> Result<(), GitError> {
+        self.run(["tag", "--delete", "--", name])?;
+        Ok(())
+    }
+
+    fn reset_keep(&self, commit: &CommitId) -> Result<(), GitError> {
+        self.run(["reset", "--quiet", "--keep", commit.0.as_str()])?;
+        Ok(())
+    }
+
     fn push_atomic(
         &self,
         remote: &str,
@@ -446,13 +481,15 @@ impl Repo for GitCli {
     }
 
     fn remote_tag(&self, remote: &str, tag: &str) -> Result<Option<CommitId>, GitError> {
+        // `remote.<name>.pushurl` may differ from the fetch URL `ls-remote` would use.
+        let push_url = self.configured_remote_url(remote, &["--push"])?;
         let reference = format!("refs/tags/{tag}");
         let peeled_reference = format!("{reference}^{{}}");
         let output = self.run([
             "ls-remote",
             "--tags",
             "--",
-            remote,
+            push_url.as_deref().unwrap_or(remote),
             reference.as_str(),
             peeled_reference.as_str(),
         ])?;
@@ -469,12 +506,7 @@ impl Repo for GitCli {
     }
 
     fn remote_url(&self, remote: &str) -> Result<Option<String>, GitError> {
-        let remotes = self.run(["remote"])?;
-        if !remotes.lines().any(|name| name == remote) {
-            return Ok(None);
-        }
-        let output = self.run(["remote", "get-url", "--", remote])?;
-        Ok(Some(output.trim_end().to_owned()))
+        self.configured_remote_url(remote, &[])
     }
 }
 
