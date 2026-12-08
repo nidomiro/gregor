@@ -13,11 +13,13 @@ anyhow = "1.0.105"
 clap = { version = "4.6.10", features = ["derive"] }
 git-conventional = "1.1.0"
 globset = "0.4.22"
+quick-xml = "0.42.0"
 regex = "1.13.2"
 semver = { version = "1.0.28", features = ["serde"] }
 serde = { version = "1.0.229", features = ["derive"] }
 thiserror = "2.0.21"
 toml = "1.2.3"
+toml_edit = { version = "0.25.21", default-features = false, features = ["parse"] }
 
 [dev-dependencies]
 pretty_assertions = "1.4.1"
