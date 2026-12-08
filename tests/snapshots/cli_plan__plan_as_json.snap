@@ -64,6 +64,7 @@ expression: "redact_today(&run.stdout, &before, &after).replace(&repo.head(), \"
       ]
     }
   },
+  "already_released": null,
   "warnings": [
     "commit ca76735 is not a Conventional Commit and is left out of version and changelog: WIP"
   ]

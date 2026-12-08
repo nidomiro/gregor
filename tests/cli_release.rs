@@ -464,10 +464,10 @@ async fn a_rejected_push_fails_and_undoes_the_local_release() {
             Run {
                 code: 1,
                 stdout: String::new(),
-                stderr: "error: branch or tag moved on the remote; rerun the release (the local \
-                         release commit and tag were removed)\n\
+                stderr: "error: branch or tag moved on the remote; rerun the release\n\
                          HEAD:refs/heads/main [rejected] (non-fast-forward)\n\
-                         refs/tags/v1.1.0-rc.1:refs/tags/v1.1.0-rc.1 [rejected] (atomic push failed)\n"
+                         refs/tags/v1.1.0-rc.1:refs/tags/v1.1.0-rc.1 [rejected] (atomic push failed)\n\
+                         The local release changes were undone.\n"
                     .into(),
             },
             State {
@@ -506,11 +506,11 @@ async fn a_remote_refusal_fails_and_undoes_the_local_release() {
             Run {
                 code: 1,
                 stdout: String::new(),
-                stderr: "error: the remote refused the push (branch protection?); the local \
-                         release commit and tag were removed\n\
+                stderr: "error: the remote refused the push (branch protection?)\n\
                          HEAD:refs/heads/main [remote rejected] (pre-receive hook declined)\n\
                          refs/tags/v1.1.0-rc.1:refs/tags/v1.1.0-rc.1 [remote rejected] \
-                         (pre-receive hook declined)\n"
+                         (pre-receive hook declined)\n\
+                         The local release changes were undone.\n"
                     .into(),
             },
             state,
@@ -529,6 +529,12 @@ async fn failed_preconditions_write_nothing() {
     fixture
         .repo
         .git(&["remote", "add", "upstream", other.path_str()]);
+    fixture.repo.git(&[
+        "remote",
+        "add",
+        "mirror",
+        "https://x-access-token:ghs_secret@gitlab.example/acme/widget.git",
+    ]);
     let head = fixture.repo.head();
     let state = fixture.state();
 
@@ -538,6 +544,7 @@ async fn failed_preconditions_write_nothing() {
         fixture.release_with_env(&["--channel", "rc"], &[]),
         fixture.release(&["--channel", "rc", "--remote", "upstream"]),
         fixture.release(&["--channel", "rc", "--remote", "nowhere"]),
+        fixture.release(&["--channel", "rc", "--remote", "mirror"]),
         fixture.release(&["--channel", "nightly"]),
     ];
     fixture.repo.write("notes.txt", "draft\n");
@@ -574,6 +581,10 @@ async fn failed_preconditions_write_nothing() {
                     other.path_str()
                 )),
                 error("there is no remote `nowhere` to release to"),
+                error(
+                    "remote `mirror` (https://***@gitlab.example/acme/widget.git) is not a \
+                     GitHub repository; gregor release creates GitHub Releases"
+                ),
                 error("unknown channel `nightly`; configured channels: beta, rc, stable"),
             ],
             error(
@@ -665,8 +676,9 @@ async fn a_release_whose_github_release_failed_resumes_from_the_planned_commit()
     fixture.push();
     let planned = fixture.repo.head();
     let failed = fixture.release(&["--channel", "rc"]);
+    let failed_outputs = fixture.outputs().unwrap_or_default();
     let release = fixture.repo.head();
-    // A rerun of the CI job checks out the commit the release was planned for.
+    // A rerun of a CI job that checks out the planned commit instead of the branch.
     fixture.repo.git(&["reset", "--quiet", "--hard", &planned]);
 
     let before = today();
@@ -713,8 +725,8 @@ async fn a_release_whose_github_release_failed_resumes_from_the_planned_commit()
             Some(release.clone()),
             vec![json!("v1.1.0-rc.1"), json!("v1.1.0-rc.1")],
             Some(format!(
-                "release_created=true\nversion=1.1.0-rc.1\ntag=v1.1.0-rc.1\nchannel=rc\n\
-                 prerelease=true\nsha={release}\n"
+                "{failed_outputs}release_created=true\nversion=1.1.0-rc.1\ntag=v1.1.0-rc.1\n\
+                 channel=rc\nprerelease=true\nsha={release}\n"
             )),
         )
     );
@@ -722,6 +734,131 @@ async fn a_release_whose_github_release_failed_resumes_from_the_planned_commit()
         redact_today(&resumed.stdout, &before, &after)
             .replace(&release, "[release]")
             .replace(&release[..7], "[release]")
+    );
+    assert_eq!(
+        failed_outputs,
+        format!(
+            "release_created=false\nversion=1.1.0-rc.1\ntag=v1.1.0-rc.1\nchannel=rc\n\
+             prerelease=true\nsha={release}\n"
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_rerun_on_the_branch_accepts_the_planned_commit_as_the_release_commit_parent() {
+    let fixture = Fixture::new(CONFIG).await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/widget/releases"))
+        .respond_with(ResponseTemplate::new(502).set_body_json(json!({
+            "message": "Server Error",
+        })))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&fixture.github)
+        .await;
+    fixture.repo.commit("feat: batch loading");
+    fixture.push();
+    let planned = fixture.repo.head();
+    let failed = fixture.release(&["--channel", "rc"]);
+    let release = fixture.repo.head();
+
+    let resumed = fixture.release(&[
+        "--channel",
+        "rc",
+        "--expect-sha",
+        &planned,
+        "--expect-version",
+        "1.1.0-rc.1",
+    ]);
+
+    assert_eq!(
+        (
+            failed.code,
+            resumed.code,
+            resumed.stderr.as_str(),
+            resumed.stdout.lines().skip(8).take(3).collect::<Vec<_>>(),
+            fixture.repo.head(),
+            fixture.created_releases().await.len(),
+        ),
+        (
+            1,
+            0,
+            "",
+            vec![
+                "",
+                "Steps:",
+                "  1. create GitHub Release `v1.1.0-rc.1` (prerelease, not latest)"
+            ],
+            release,
+            2,
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_push_that_fails_after_reaching_the_remote_still_publishes() {
+    let fixture = Fixture::new(CONFIG).await;
+    fixture.repo.commit("feat: batch loading");
+    fixture.push();
+    // A second push URL that fails makes `git push` fail after the first one went through.
+    let missing = fixture.ci.path().join("missing.git");
+    fixture.repo.git(&[
+        "remote",
+        "set-url",
+        "--add",
+        "--push",
+        "origin",
+        &missing.display().to_string(),
+    ]);
+
+    let run = fixture.release(&["--channel", "rc"]);
+
+    let release = fixture.repo.head();
+    assert_eq!(
+        (
+            run.code,
+            run.stderr.as_str(),
+            fixture.origin.resolve("refs/heads/main"),
+            fixture.origin.resolve("refs/tags/v1.1.0-rc.1"),
+            fixture.created_releases().await.len(),
+        ),
+        (0, "", Some(release.clone()), Some(release), 1)
+    );
+}
+
+#[tokio::test]
+async fn a_push_with_unknown_outcome_keeps_the_local_release() {
+    let fixture = Fixture::new(CONFIG).await;
+    fixture.repo.commit("feat: batch loading");
+    fixture.push();
+    let planned = fixture.repo.head();
+    let missing = fixture.ci.path().join("missing.git");
+    fixture.repo.git(&[
+        "remote",
+        "set-url",
+        "--push",
+        "origin",
+        &missing.display().to_string(),
+    ]);
+
+    let run = fixture.release(&["--channel", "rc"]);
+
+    let release = fixture.repo.head();
+    assert_eq!(
+        (
+            run.code,
+            run.stdout.as_str(),
+            fixture.repo.git(&["rev-parse", "HEAD~1"]),
+            fixture.repo.git(&["rev-parse", "v1.1.0-rc.1^{commit}"]),
+            fixture.origin.resolve("refs/tags/v1.1.0-rc.1"),
+            fixture.created_releases().await.len(),
+        ),
+        (1, "", planned.clone(), release, None, 0)
+    );
+    insta::assert_snapshot!(
+        run.stderr
+            .replace(&missing.display().to_string(), "[missing]")
+            .replace(&planned, "[planned]")
     );
 }
 
@@ -790,7 +927,7 @@ async fn an_existing_github_release_is_reported_as_already_released() {
         (
             run.code,
             run.stderr.as_str(),
-            run.stdout.lines().take(8).collect::<Vec<_>>(),
+            run.stdout.lines().take(10).collect::<Vec<_>>(),
             fixture.created_releases().await,
             fixture.outputs(),
         ),
@@ -806,6 +943,8 @@ async fn an_existing_github_release_is_reported_as_already_released() {
                 "Latest:          no",
                 &format!("Commit:          {head}"),
                 "GitHub Release:  https://github.com/acme/widget/releases/tag/v1.1.0-beta.1",
+                "",
+                "Release entry:",
             ],
             vec![],
             Some(format!(
@@ -817,10 +956,99 @@ async fn an_existing_github_release_is_reported_as_already_released() {
 }
 
 #[tokio::test]
-async fn a_release_tag_at_head_that_is_not_on_the_remote_is_an_error() {
+async fn an_interrupted_tag_only_release_is_pushed_and_published() {
     let fixture = Fixture::new(TAG_ONLY_CONFIG).await;
     fixture.repo.commit("feat: batch loading");
     fixture.push();
+    fixture.repo.tag("v1.1.0-beta.1");
+    let head = fixture.repo.head();
+
+    let run = fixture.release(&["--channel", "beta"]);
+
+    let tags: Vec<Value> = fixture
+        .created_releases()
+        .await
+        .iter()
+        .map(|release| release["tag_name"].clone())
+        .collect();
+    assert_eq!(
+        (
+            run.code,
+            run.stderr.as_str(),
+            run.stdout.lines().skip(8).take(4).collect::<Vec<_>>(),
+            fixture.origin.resolve("refs/heads/main"),
+            fixture.origin.resolve("refs/tags/v1.1.0-beta.1"),
+            tags,
+        ),
+        (
+            0,
+            "",
+            vec![
+                "",
+                "Steps:",
+                "  1. push `v1.1.0-beta.1` to `origin`",
+                "  2. create GitHub Release `v1.1.0-beta.1` (prerelease, not latest)",
+            ],
+            Some(head.clone()),
+            Some(head),
+            vec![json!("v1.1.0-beta.1")],
+        )
+    );
+}
+
+#[tokio::test]
+async fn an_interrupted_release_commit_is_pushed_and_published() {
+    let fixture = Fixture::new(CONFIG).await;
+    fixture.repo.commit("feat: batch loading");
+    fixture.push();
+    let planned = fixture.repo.head();
+    // What a release left behind when it stopped between tagging and pushing.
+    fixture.repo.commit_file(
+        "gradle.properties",
+        "group=com.acme\nversion=1.1.0-rc.1\n",
+        "chore(release): v1.1.0-rc.1\n\nGregor-Release: 1.1.0-rc.1",
+    );
+    fixture.repo.tag("v1.1.0-rc.1");
+    let release = fixture.repo.head();
+
+    let run = fixture.release(&["--channel", "rc", "--expect-sha", &planned]);
+
+    assert_eq!(
+        (
+            run.code,
+            run.stderr.as_str(),
+            run.stdout.lines().skip(8).take(4).collect::<Vec<_>>(),
+            fixture.origin.resolve("refs/heads/main"),
+            fixture.origin.resolve("refs/tags/v1.1.0-rc.1"),
+            fixture.created_releases().await.len(),
+            fixture.outputs(),
+        ),
+        (
+            0,
+            "",
+            vec![
+                "",
+                "Steps:",
+                "  1. push `main` and `v1.1.0-rc.1` to `origin` atomically",
+                "  2. create GitHub Release `v1.1.0-rc.1` (prerelease, not latest)",
+            ],
+            Some(release.clone()),
+            Some(release.clone()),
+            1,
+            Some(format!(
+                "release_created=true\nversion=1.1.0-rc.1\ntag=v1.1.0-rc.1\nchannel=rc\n\
+                 prerelease=true\nsha={release}\n"
+            )),
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_release_tag_that_gregor_cannot_push_is_an_error_with_instructions() {
+    let fixture = Fixture::new(TAG_ONLY_CONFIG).await;
+    fixture.push();
+    fixture.repo.commit("feat: batch loading");
+    fixture.repo.commit("fix: keep the key order");
     fixture.repo.tag("v1.1.0-beta.1");
     let state = fixture.state();
 
@@ -832,9 +1060,12 @@ async fn a_release_tag_at_head_that_is_not_on_the_remote_is_an_error() {
             Run {
                 code: 1,
                 stdout: String::new(),
-                stderr: "error: HEAD's release tag `v1.1.0-beta.1` is not on the remote \
-                         `origin`; push it (`git push origin refs/tags/v1.1.0-beta.1`) or \
-                         delete it (`git tag --delete v1.1.0-beta.1`)\n"
+                stderr: "error: release tag `v1.1.0-beta.1` is at HEAD but not on `origin`, and \
+                         HEAD is neither `origin`'s `main` nor a release commit directly on top \
+                         of it, so gregor cannot finish it. Push it yourself (`git push --atomic \
+                         origin HEAD:refs/heads/main refs/tags/v1.1.0-beta.1`) or drop it (`git \
+                         tag --delete v1.1.0-beta.1`, plus `git reset --keep HEAD~1` if HEAD is \
+                         its release commit)\n"
                     .into(),
             },
             state,

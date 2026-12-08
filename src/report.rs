@@ -24,7 +24,17 @@ pub struct PlanReport {
     pub sha: String,
     /// `None` when there is nothing to release.
     pub release: Option<PlannedRelease>,
+    /// The release of the channel tagged at `HEAD`, when its GitHub Release exists.
+    pub already_released: Option<PublishedRef>,
     pub warnings: Vec<String>,
+}
+
+/// A release that is published on GitHub.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PublishedRef {
+    pub version: String,
+    pub tag: String,
+    pub url: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -120,7 +130,7 @@ pub fn display_path(path: &Path) -> String {
 /// not included; they go to stderr.
 pub fn render_plan_text(report: &PlanReport) -> String {
     let Some(release) = &report.release else {
-        return format!("Nothing to release in channel `{}`.\n", report.channel);
+        return format!("{}\n", nothing_planned(report, false));
     };
     let mut out = String::new();
     let field = |out: &mut String, label: &str, value: &str| {
@@ -167,6 +177,22 @@ fn text_file_changes(out: &mut String, changes: &[FileDiff]) {
     }
 }
 
+/// Why a plan has no release: nothing to release, or already released (with `markdown`
+/// the release is linked).
+fn nothing_planned(report: &PlanReport, markdown: bool) -> String {
+    match &report.already_released {
+        Some(released) if markdown => format!(
+            "Already released in channel `{}`: [{}]({}).",
+            report.channel, released.tag, released.url
+        ),
+        Some(released) => format!(
+            "Already released in channel `{}`: {} ({}).",
+            report.channel, released.tag, released.url
+        ),
+        None => format!("Nothing to release in channel `{}`.", report.channel),
+    }
+}
+
 fn text_ref(release: Option<&ReleaseRef>) -> String {
     match release {
         Some(release) => format!("{} ({})", release.version, release.tag),
@@ -179,11 +205,7 @@ pub fn render_plan_markdown(report: &PlanReport) -> String {
     let mut out = String::new();
     match &report.release {
         None => {
-            let _ = writeln!(
-                out,
-                "# Release plan\n\nNothing to release in channel `{}`.",
-                report.channel
-            );
+            let _ = writeln!(out, "# Release plan\n\n{}", nothing_planned(report, true));
         }
         Some(release) => {
             let _ = writeln!(out, "# Release plan: {}\n", release.tag);
@@ -288,10 +310,13 @@ pub fn render_bump_text(report: &BumpReport) -> String {
 pub enum ReleaseStatus {
     /// A new release: file updates and commit (if any), tag, push, GitHub Release.
     Released,
-    /// The tag was pushed before; only its missing GitHub Release was created.
+    /// A release that was tagged before: pushed if it was not, and its missing GitHub
+    /// Release created.
     Resumed,
     /// Tag and GitHub Release exist already; nothing was done.
     AlreadyReleased,
+    /// Pushed, but creating the GitHub Release failed.
+    PublishFailed,
     NothingToRelease,
 }
 
@@ -300,11 +325,17 @@ impl ReleaseStatus {
         match (self, dry_run) {
             (ReleaseStatus::Released, false) => "released",
             (ReleaseStatus::Released, true) => "would release",
-            (ReleaseStatus::Resumed, false) => "published the missing GitHub Release",
-            (ReleaseStatus::Resumed, true) => "would publish the missing GitHub Release",
+            (ReleaseStatus::Resumed, false) => "finished the interrupted release",
+            (ReleaseStatus::Resumed, true) => "would finish the interrupted release",
             (ReleaseStatus::AlreadyReleased, _) => "already released",
+            (ReleaseStatus::PublishFailed, _) => "pushed, but creating the GitHub Release failed",
             (ReleaseStatus::NothingToRelease, _) => "nothing to release",
         }
+    }
+
+    /// Whether this run changed the version files.
+    fn changed_files(self) -> bool {
+        matches!(self, ReleaseStatus::Released | ReleaseStatus::PublishFailed)
     }
 }
 
@@ -362,13 +393,14 @@ pub fn render_release_text(report: &ReleaseReport) -> String {
         field(&mut out, "GitHub Release", url);
     }
 
-    out.push_str("\nSteps:\n");
+    if !report.steps.is_empty() {
+        out.push_str("\nSteps:\n");
+    }
     for (index, step) in report.steps.iter().enumerate() {
         let _ = writeln!(out, "  {}. {step}", index + 1);
     }
     if let Some(entry) = &report.entry {
-        // An existing release changed its files before.
-        if report.status == ReleaseStatus::Released {
+        if report.status.changed_files() {
             out.push_str("\nFile changes:\n");
             text_file_changes(&mut out, &report.file_changes);
         }
@@ -408,7 +440,9 @@ pub fn render_release_markdown(report: &ReleaseReport) -> String {
             if let Some(url) = &report.release_url {
                 row(&mut out, "GitHub Release", url);
             }
-            out.push_str("\n## Steps\n\n");
+            if !report.steps.is_empty() {
+                out.push_str("\n## Steps\n\n");
+            }
             for (index, step) in report.steps.iter().enumerate() {
                 let _ = writeln!(out, "{}. {step}", index + 1);
             }
@@ -430,7 +464,7 @@ pub fn render_release_markdown(report: &ReleaseReport) -> String {
     }
 
     if let Some(entry) = &report.entry {
-        if report.status == ReleaseStatus::Released {
+        if report.status.changed_files() {
             out.push_str("\n## File changes\n\n");
             markdown_file_changes(&mut out, &report.file_changes);
         }
@@ -483,6 +517,7 @@ mod tests {
                 })],
                 entry: entry(),
             }),
+            already_released: None,
             warnings: vec!["commit 1234567 is not a Conventional Commit".into()],
         }
     }
@@ -577,6 +612,7 @@ mod tests {
             channel: "stable".into(),
             sha: "0123456789abcdef".into(),
             release: None,
+            already_released: None,
             warnings: vec![],
         };
 
@@ -596,6 +632,7 @@ mod tests {
             channel: "stable".into(),
             sha: "0123456789abcdef".into(),
             release: None,
+            already_released: None,
             warnings: vec![
                 "commit 1234567 is not a Conventional Commit and is left out of version and \
                  changelog: <b>WIP</b>"

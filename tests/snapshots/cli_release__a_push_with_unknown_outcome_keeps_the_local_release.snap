@@ -1,0 +1,15 @@
+---
+source: tests/cli_release.rs
+expression: "run.stderr.replace(&missing.display().to_string(),\n\"[missing]\").replace(&planned, \"[planned]\")"
+---
+error: pushing `v1.1.0-rc.1` failed, and whether `origin` received it is unknown: `git push --atomic --porcelain -- origin HEAD:refs/heads/main refs/tags/v1.1.0-rc.1` failed: fatal: '[missing]' does not appear to be a git repository
+fatal: Could not read from remote repository.
+
+Please make sure you have the correct access rights
+and the repository exists.
+Looking it up failed as well: `git ls-remote -- [missing] refs/tags/v1.1.0-rc.1 refs/tags/v1.1.0-rc.1^{}` failed: fatal: '[missing]' does not appear to be a git repository
+fatal: Could not read from remote repository.
+
+Please make sure you have the correct access rights
+and the repository exists.
+The local release was kept: rerun `gregor release` to push it, or drop it with `git tag --delete v1.1.0-rc.1 && git reset --keep [planned]`.

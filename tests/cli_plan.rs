@@ -2,8 +2,13 @@
 
 mod support;
 
+use std::ffi::OsStr;
+
 use pretty_assertions::assert_eq;
+use serde_json::json;
 use support::{Run, TestRepo, redact_today, today};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const CONFIG: &str = r#"[release]
 pre-release-channels = ["alpha", "beta", "rc"]
@@ -267,6 +272,73 @@ fn a_release_tagged_at_head_is_planned_instead_of_a_new_one() {
         )
     );
     insta::assert_snapshot!(run.stdout.replace(&head, "[head]"));
+}
+
+/// Runs `gregor plan` at the tagged `v1.1.0` with a token and a GitHub API whose lookup
+/// of `v1.1.0` answers with `status`; returns the run, `$GITHUB_OUTPUT`, and `HEAD`.
+async fn plan_tagged_head_with_token(status: u16) -> (Run, String, String) {
+    let repo = fresh_line();
+    repo.git(&["reset", "--quiet", "--hard", "v1.1.0"]);
+    let github = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widget/releases/tags/v1.1.0"))
+        .respond_with(ResponseTemplate::new(status).set_body_json(json!({
+            "message": "Not Found",
+            "tag_name": "v1.1.0",
+            "html_url": "https://github.com/acme/widget/releases/tag/v1.1.0",
+        })))
+        .expect(1)
+        .mount(&github)
+        .await;
+    let ci = tempfile::TempDir::new().expect("create temp dir");
+    let output = ci.path().join("output");
+    let uri = github.uri();
+
+    let run = repo.gregor_with_env(
+        &["plan"],
+        &[
+            ("GITHUB_OUTPUT", output.as_os_str()),
+            ("GITHUB_TOKEN", OsStr::new("test-token")),
+            ("GITHUB_API_URL", OsStr::new(&uri)),
+        ],
+    );
+
+    let outputs = std::fs::read_to_string(&output).expect("outputs");
+    (run, outputs, repo.head())
+}
+
+#[tokio::test]
+async fn with_a_token_a_published_release_at_head_needs_no_new_release() {
+    let (run, outputs, _) = plan_tagged_head_with_token(200).await;
+
+    assert_eq!(
+        (run, outputs),
+        (
+            Run {
+                code: 0,
+                stdout: "Already released in channel `stable`: v1.1.0 \
+                         (https://github.com/acme/widget/releases/tag/v1.1.0).\n"
+                    .into(),
+                stderr: String::new(),
+            },
+            "release_planned=false\n".to_owned()
+        )
+    );
+}
+
+#[tokio::test]
+async fn with_a_token_an_unpublished_release_at_head_is_planned() {
+    let (run, outputs, head) = plan_tagged_head_with_token(404).await;
+
+    assert_eq!(
+        (run.code, run.stderr, run.stdout.lines().next(), outputs),
+        (
+            0,
+            String::new(),
+            Some("Version:         1.1.0"),
+            format!("release_planned=true\nversion=1.1.0\ntag=v1.1.0\nsha={head}\n")
+        )
+    );
 }
 
 #[test]

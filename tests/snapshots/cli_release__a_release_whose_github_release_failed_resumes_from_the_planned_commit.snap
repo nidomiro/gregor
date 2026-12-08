@@ -2,7 +2,7 @@
 source: tests/cli_release.rs
 expression: "redact_today(&resumed.stdout, &before,\n&after).replace(&release, \"[release]\").replace(&release[..7], \"[release]\")"
 ---
-Status:          published the missing GitHub Release
+Status:          finished the interrupted release
 Version:         1.1.0-rc.1
 Tag:             v1.1.0-rc.1
 Channel:         rc

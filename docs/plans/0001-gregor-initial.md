@@ -324,6 +324,12 @@ sequenceDiagram
   end
 ```
 
+The release job checks out the **branch** (`actions/checkout` with `ref: <branch>`), not
+the planned sha: gregor commits onto the branch and refuses a detached `HEAD`.
+`--expect-sha` is what ties the job to the approved commit. On a rerun after the release
+commit was pushed, the branch tip is that release commit, and `--expect-sha` accepts the
+planned commit as its parent (§8.2, resume).
+
 ### 8.1 `gregor plan`
 
 - Computes the release for `--channel` without writing anything.
@@ -332,11 +338,13 @@ sequenceDiagram
 - Writes `release_planned`, `version`, `tag`, and `sha` to `$GITHUB_OUTPUT` so the
   release job can verify them.
 - A release of the requested channel that is already tagged at `HEAD` (or at `HEAD`'s
-  release commit, see resume in §8.2) is shown as that release, marked as tagged,
-  instead of planning a new one. `plan` stays offline, so it cannot tell whether the
-  GitHub Release exists; `release` then either finishes it or reports "already
-  released". This keeps `plan` and `release` in agreement, so `--expect-version` from
-  the plan always matches.
+  release commit, see resume in §8.2) takes the place of a new one. With an API token
+  (`GITHUB_TOKEN`, else `GH_TOKEN`) and a GitHub `origin`, `plan` asks whether its
+  GitHub Release exists: if so, it reports "already released" and
+  `release_planned=false`, so no approval is requested. Otherwise (no release, or no
+  token to ask with) it shows that release, marked as tagged, and `release` then
+  finishes it. This keeps `plan` and `release` in agreement, so `--expect-version`
+  from the plan always matches.
 - `--fail-if-empty`: "nothing to release" exits with code 1 (after writing the CI
   outputs); without it the exit code is 0 and `release_planned=false`.
 
@@ -352,29 +360,41 @@ sequenceDiagram
   `https://api.github.com`.
 - `--expect-*`: if `HEAD` differs from the approved sha, or the recomputed version
   differs from the approved one, gregor aborts before writing anything. The approval is
-  therefore always for exactly what gets released.
+  therefore always for exactly what gets released. The one exception is a rerun that
+  finds the release commit made from the approved sha at `HEAD` (resume below).
 - Steps: plan → apply file updates → commit `chore(release): <tag>` with trailer
   `Gregor-Release: <version>` → annotated tag (message `<tag>`) → atomic push → GitHub
   Release → CI outputs.
 - **No file changes** (no `[[files]]` configured, or none applies to the channel):
   no commit. gregor tags `HEAD` and pushes only the tag. Branch protection is then not
   involved.
-- **Push rejected or failing**: gregor deletes the local tag and moves the branch back
-  to the original `HEAD` (`git reset --keep`), so a rerun starts from the same state.
-  A rejection because the branch or tag moved says "rerun the release"; a refusal by
-  the remote (hook, branch protection) shows git's per-ref message.
+- **Push rejected** (branch or tag moved, or refused by a hook or branch protection):
+  gregor deletes the local tag and moves the branch back to the original `HEAD`
+  (`git reset --keep`), so a rerun starts from the same state. Every undo step runs even
+  if an earlier one fails; all failures are reported. A rejection because the branch or
+  tag moved says "rerun the release"; a refusal shows git's per-ref message.
+- **Push failed without a verdict** (connection lost, a second push URL failed, …): the
+  push is atomic, so gregor looks up the tag on the remote. At the new commit: the push
+  went through, and gregor continues with the GitHub Release. Missing or elsewhere:
+  nothing changed, and gregor undoes as above. Lookup failed too: the outcome is
+  unknown, so gregor keeps the local release and says how to rerun or drop it.
 - **Resumable**: a release of the requested channel that is already tagged takes
   precedence over planning a new one. It counts when its tag is at `HEAD`, or at
   `HEAD`'s release commit (a `Gregor-Release` commit for that version whose only parent
-  is `HEAD`): that is what "re-run failed jobs" checks out after a release that made a
-  commit, because CI checks out the commit the release was planned for. The tag must
-  be on the remote at the same commit (else an error says how to fix it). Then:
-  - GitHub Release missing (e.g. the API call failed): gregor moves the branch to the
-    release commit if needed and only creates the GitHub Release; outputs as for a new
-    release.
+  is `HEAD`, what a job that checks out the planned sha finds). Then:
+  - Tag on the remote at the same commit, GitHub Release missing (e.g. the API call
+    failed): gregor moves the branch to the release commit if needed and only creates
+    the GitHub Release; outputs as for a new release.
+  - Tag at `HEAD` but not on the remote (interrupted between tagging and pushing):
+    gregor pushes it when `HEAD` is the remote branch tip (tag-only release) or a
+    release commit directly on top of it, together with the branch; then it creates
+    the GitHub Release. Otherwise it fails and names the commands to push or drop it.
   - GitHub Release present: "already released", `release_created=false`, exit code 0.
   - Only the requested channel counts: on a commit tagged `1.1.0-rc.1`,
     `--channel stable` still plans the promotion to `1.1.0`.
+- **GitHub Release failed after the push**: the error says to rerun (which resumes),
+  and the CI outputs still carry `release_created=false`, `version`, `tag`, and `sha`,
+  so a later step can fail clearly.
 - `--dry-run` runs every check (including the GitHub Release lookup of a tagged
   release) and prints the plan, the file diffs, and the steps it would take. It writes
   nothing, not even CI outputs.

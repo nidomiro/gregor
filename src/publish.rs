@@ -1,7 +1,8 @@
 //! `gregor release` (§8.2): checks, file updates, release commit, annotated tag, atomic
 //! push, and the GitHub Release. Finishes an interrupted release instead of planning a
-//! new one, and undoes its local commit and tag when the push fails.
+//! new one, and undoes its local commit and tag when the push definitely failed.
 
+use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -27,7 +28,7 @@ pub struct ReleaseOptions<'a> {
     pub release_as: Option<semver::Version>,
     /// Abort unless the release gets exactly this version.
     pub expect_version: Option<&'a str>,
-    /// Abort unless `HEAD` is exactly this commit.
+    /// Abort unless `HEAD` is exactly this commit, or the release commit made from it.
     pub expect_sha: Option<&'a str>,
     /// Remote to push to.
     pub remote: &'a str,
@@ -62,23 +63,54 @@ pub enum ReleaseError {
         #[source]
         source: io::Error,
     },
-    #[error(
-        "branch or tag moved on the remote; rerun the release (the local release commit and \
-         tag were removed)\n{message}"
-    )]
+    #[error("branch or tag moved on the remote; rerun the release\n{message}")]
     PushStale { message: String },
-    #[error(
-        "the remote refused the push (branch protection?); the local release commit and tag \
-         were removed\n{message}"
-    )]
+    #[error("the remote refused the push (branch protection?)\n{message}")]
     PushRefused { message: String },
-    #[error("pushing the release failed; the local release commit and tag were removed: {0}")]
+    #[error("pushing the release failed: {0}")]
     Push(GitError),
     #[error(
-        "HEAD's release tag `{tag}` is not on the remote `{remote}`; push it \
-         (`git push {remote} refs/tags/{tag}`) or delete it (`git tag --delete {tag}`)"
+        "pushing `{tag}` failed, and whether `{remote}` received it is unknown: {push}\n\
+         Looking it up failed as well: {lookup}\n\
+         The local release was kept: rerun `gregor release` to push it, or drop it with {drop}."
     )]
-    TagNotPushed { tag: String, remote: String },
+    PushUnknown {
+        tag: String,
+        remote: String,
+        push: Box<GitError>,
+        lookup: Box<GitError>,
+        /// Commands that undo the local release.
+        drop: String,
+    },
+    #[error("{error}\nThe local release changes were undone.")]
+    Undone { error: Box<ReleaseError> },
+    #[error("{error}\nUndoing the local release changes failed: {}", join(.undo))]
+    UndoFailed {
+        error: Box<ReleaseError>,
+        undo: Vec<ReleaseError>,
+    },
+    #[error(
+        "release tag `{tag}` is at HEAD but not on `{remote}`, and HEAD is neither `{remote}`'s \
+         `{branch}` nor a release commit directly on top of it, so gregor cannot finish it. \
+         Push it yourself (`git push --atomic {remote} HEAD:refs/heads/{branch} \
+         refs/tags/{tag}`) or drop it (`git tag --delete {tag}`, plus `git reset --keep \
+         HEAD~1` if HEAD is its release commit)"
+    )]
+    TagNotPushed {
+        tag: String,
+        remote: String,
+        branch: String,
+    },
+    #[error(
+        "release tag `{tag}` is at the release commit {commit} on top of HEAD, but not on \
+         `{remote}`. Switch to it (`git reset --keep {tag}`) and rerun `gregor release` to \
+         push it, or drop it (`git tag --delete {tag}`)"
+    )]
+    ReleaseCommitNotPushed {
+        tag: String,
+        commit: String,
+        remote: String,
+    },
     #[error("release tag `{tag}` points to {local} here but to {remote_commit} on `{remote}`")]
     TagDiffers {
         tag: String,
@@ -94,12 +126,21 @@ pub enum ReleaseError {
         tag: String,
         #[source]
         source: ForgeError,
+        /// What was done: everything but the GitHub Release.
+        report: Box<ReleaseReport>,
     },
-    #[error("{error}; undoing the local release changes failed as well: {undo}")]
-    UndoFailed {
-        error: Box<ReleaseError>,
-        undo: Box<ReleaseError>,
-    },
+}
+
+/// `errors` as `a; b; c`.
+fn join(errors: &[ReleaseError]) -> String {
+    let mut out = String::new();
+    for (index, error) in errors.iter().enumerate() {
+        if index > 0 {
+            out.push_str("; ");
+        }
+        let _ = write!(out, "{error}");
+    }
+    out
 }
 
 /// Runs `gregor release` on the repository at `root`.
@@ -107,8 +148,8 @@ pub enum ReleaseError {
 /// Before anything is written: a clean working tree, an allowed branch, `HEAD` equal to
 /// `expect_sha`, and the version equal to `expect_version`. A release of the channel
 /// that is already tagged at `HEAD` (or at `HEAD`'s release commit) takes precedence
-/// over planning a new one ([`Context::next`]): its tag must be on the remote, and then
-/// only its missing GitHub Release is created.
+/// over planning a new one ([`Context::next`]): it is pushed if it was not, and its
+/// missing GitHub Release is created.
 pub async fn release<R: Repo, F: Forge>(
     context: &Context<'_, R>,
     repo: &R,
@@ -120,17 +161,12 @@ pub async fn release<R: Repo, F: Forge>(
     if !repo.is_clean()? {
         return Err(ReleaseError::DirtyTree);
     }
-    let head = context.head();
-    if let Some(expected) = options.expect_sha
-        && expected != head.0
-    {
-        return Err(ReleaseError::ShaMismatch {
-            expected: expected.to_owned(),
-            head: head.0.clone(),
-        });
+    let next = context.next(options.channel, options.release_as.clone())?;
+    if let Some(expected) = options.expect_sha {
+        expect_sha(context, &next, expected)?;
     }
     let mut warnings: Vec<String> = context.warnings().iter().map(ToString::to_string).collect();
-    match context.next(options.channel, options.release_as.clone())? {
+    match next {
         NextRelease::Nothing => {
             if let Some(expected) = options.expect_version {
                 return Err(ReleaseError::VersionMismatch {
@@ -191,6 +227,34 @@ pub fn make_latest(releases: &[Release], version: &ReleaseVersion) -> bool {
             .all(|release| release.version <= *version)
 }
 
+/// `HEAD` must be the planned commit. A release job that checks out the branch and
+/// reruns after the release commit was pushed finds that commit at `HEAD` instead; its
+/// parent is the planned commit.
+fn expect_sha<R: Repo>(
+    context: &Context<'_, R>,
+    next: &NextRelease,
+    expected: &str,
+) -> Result<(), ReleaseError> {
+    let head = context.head();
+    if expected == head.0 {
+        return Ok(());
+    }
+    if let NextRelease::Tagged(tagged) = next
+        && !tagged.on_release_commit
+        // An `expected` that is no commit at all is a mismatch, not a git error.
+        && matches!(
+            context.is_release_commit_on(&CommitId(expected.to_owned()), &tagged.release),
+            Ok(true)
+        )
+    {
+        return Ok(());
+    }
+    Err(ReleaseError::ShaMismatch {
+        expected: expected.to_owned(),
+        head: head.0.clone(),
+    })
+}
+
 fn expect_version(options: &ReleaseOptions, version: &ReleaseVersion) -> Result<(), ReleaseError> {
     match options.expect_version {
         Some(expected) if expected != version.to_string() => Err(ReleaseError::VersionMismatch {
@@ -226,9 +290,10 @@ async fn release_new<R: Repo, F: Forge>(
         plan.tag, plan.version
     );
     let head = context.head();
+    let with_commit = !changes.is_empty();
 
     let mut steps = Vec::new();
-    if !changes.is_empty() {
+    if with_commit {
         let paths: Vec<String> = changes
             .iter()
             .map(|change| format!("`{}`", display_path(&change.path)))
@@ -239,14 +304,14 @@ async fn release_new<R: Repo, F: Forge>(
             plan.tag
         ));
         steps.push(format!("tag the release commit as `{}`", plan.tag));
-        steps.push(format!(
-            "push `{branch}` and `{}` to `{}` atomically",
-            plan.tag, options.remote
-        ));
     } else {
         steps.push(format!("tag {} as `{}`", head.short(), plan.tag));
-        steps.push(format!("push `{}` to `{}`", plan.tag, options.remote));
     }
+    steps.push(push_step(
+        with_commit.then_some(branch.as_str()),
+        &plan.tag,
+        options.remote,
+    ));
     steps.push(create_step(&plan.tag, prerelease, latest));
 
     let mut report = ReleaseReport {
@@ -258,7 +323,7 @@ async fn release_new<R: Repo, F: Forge>(
         tag: Some(plan.tag.clone()),
         prerelease: Some(prerelease),
         make_latest: Some(latest),
-        sha: changes.is_empty().then(|| head.0.clone()),
+        sha: (!with_commit).then(|| head.0.clone()),
         release_url: None,
         steps,
         file_changes: changes.iter().map(FileDiff::from).collect(),
@@ -282,9 +347,7 @@ async fn release_new<R: Repo, F: Forge>(
             return Err(undo.fail(repo, root, ReleaseError::Write { path, source }));
         }
     }
-    let tagged = if changes.is_empty() {
-        head.clone()
-    } else {
+    let tagged = if with_commit {
         let paths: Vec<PathBuf> = changes.iter().map(|change| change.path.clone()).collect();
         let commit = match repo.commit_paths(&paths, &message) {
             Ok(commit) => commit,
@@ -293,50 +356,42 @@ async fn release_new<R: Repo, F: Forge>(
         undo.uncommitted.clear();
         undo.committed = true;
         commit
+    } else {
+        head.clone()
     };
     if let Err(error) = repo.create_annotated_tag(&plan.tag, &tagged, &plan.tag) {
         return Err(undo.fail(repo, root, error.into()));
     }
     undo.tag = Some(plan.tag.clone());
 
-    let pushed_branch = undo.committed.then_some(branch.as_str());
-    let error = match repo.push_atomic(options.remote, pushed_branch, &plan.tag) {
-        Ok(PushOutcome::Pushed) => None,
-        Ok(PushOutcome::Rejected {
-            reason: PushRejection::Stale,
-            message,
-        }) => Some(ReleaseError::PushStale { message }),
-        Ok(PushOutcome::Rejected {
-            reason: PushRejection::Remote,
-            message,
-        }) => Some(ReleaseError::PushRefused { message }),
-        Err(error) => Some(ReleaseError::Push(error)),
-    };
-    if let Some(error) = error {
-        return Err(undo.fail(repo, root, error));
+    let pushed_branch = with_commit.then_some(branch.as_str());
+    match push(repo, options.remote, pushed_branch, &plan.tag, &tagged) {
+        Pushed::Yes => {}
+        Pushed::No(error) => return Err(undo.fail(repo, root, error)),
+        Pushed::Unknown { push, lookup } => {
+            return Err(ReleaseError::PushUnknown {
+                tag: plan.tag.clone(),
+                remote: options.remote.to_owned(),
+                push: Box::new(push),
+                lookup: Box::new(lookup),
+                drop: undo.commands(),
+            });
+        }
     }
 
-    let published = forge
-        .create_release(&NewRelease {
-            tag: plan.tag.clone(),
-            name: plan.tag.clone(),
-            body,
-            prerelease,
-            make_latest: latest,
-        })
-        .await
-        .map_err(|source| ReleaseError::Publish {
-            tag: plan.tag.clone(),
-            source,
-        })?;
-    report.release_created = true;
     report.sha = Some(tagged.0);
-    report.release_url = Some(published.url);
-    Ok(report)
+    let new_release = NewRelease {
+        tag: plan.tag.clone(),
+        name: plan.tag.clone(),
+        body,
+        prerelease,
+        make_latest: latest,
+    };
+    publish(forge, report, &new_release).await
 }
 
-/// Finishes a release that is tagged already: its tag must be on the remote at the same
-/// commit; then only a missing GitHub Release is created.
+/// Finishes a release that is tagged already: pushes the tag (and its release commit)
+/// if the remote lacks them, then creates a missing GitHub Release.
 async fn resume<R: Repo, F: Forge>(
     context: &Context<'_, R>,
     repo: &R,
@@ -346,6 +401,9 @@ async fn resume<R: Repo, F: Forge>(
     warnings: Vec<String>,
 ) -> Result<ReleaseReport, ReleaseError> {
     let release = &tagged.release;
+    let branch = context.release_branch()?.name;
+    // `Some(with_branch)` when the remote lacks the release and it is to be pushed.
+    let mut push_with_branch = None;
     match repo.remote_tag(options.remote, &release.tag)? {
         Some(commit) if commit == release.commit => {}
         Some(commit) => {
@@ -356,31 +414,56 @@ async fn resume<R: Repo, F: Forge>(
                 remote_commit: commit.0,
             });
         }
-        None => {
-            return Err(ReleaseError::TagNotPushed {
+        None if tagged.on_release_commit => {
+            return Err(ReleaseError::ReleaseCommitNotPushed {
                 tag: release.tag.clone(),
+                commit: release.commit.short().to_owned(),
                 remote: options.remote.to_owned(),
             });
         }
+        // Interrupted between tagging and pushing: HEAD is the tagged commit.
+        None => match repo.remote_branch(options.remote, &branch)? {
+            Some(tip) if tip == release.commit => push_with_branch = Some(false),
+            Some(tip) if context.is_release_commit_on(&tip, release)? => {
+                push_with_branch = Some(true);
+            }
+            _ => {
+                return Err(ReleaseError::TagNotPushed {
+                    tag: release.tag.clone(),
+                    remote: options.remote.to_owned(),
+                    branch,
+                });
+            }
+        },
     }
     let prerelease = !release.version.is_stable();
     let latest = make_latest(context.releases(), &release.version);
     let entry = context.released_entry(release)?;
     let body = render_body(&entry);
-    let existing = forge.find_release(&release.tag).await?;
+    let existing = match push_with_branch {
+        // A release cannot exist for a tag GitHub does not have.
+        Some(_) => None,
+        None => forge.find_release(&release.tag).await?,
+    };
 
     let mut steps = Vec::new();
     if existing.is_none() {
         if tagged.on_release_commit {
-            let branch = context.release_branch()?.name;
             steps.push(format!(
                 "move `{branch}` to the release commit {}",
                 release.commit.short()
             ));
         }
+        if let Some(with_branch) = push_with_branch {
+            steps.push(push_step(
+                with_branch.then_some(branch.as_str()),
+                &release.tag,
+                options.remote,
+            ));
+        }
         steps.push(create_step(&release.tag, prerelease, latest));
     }
-    let mut report = ReleaseReport {
+    let report = ReleaseReport {
         release_created: false,
         dry_run: options.dry_run,
         status: if existing.is_some() {
@@ -408,22 +491,117 @@ async fn resume<R: Repo, F: Forge>(
     if tagged.on_release_commit {
         repo.reset_keep(&release.commit)?;
     }
-    let published = forge
-        .create_release(&NewRelease {
-            tag: release.tag.clone(),
-            name: release.tag.clone(),
-            body,
-            prerelease,
-            make_latest: latest,
-        })
-        .await
-        .map_err(|source| ReleaseError::Publish {
-            tag: release.tag.clone(),
-            source,
-        })?;
-    report.release_created = true;
-    report.release_url = Some(published.url);
-    Ok(report)
+    if let Some(with_branch) = push_with_branch {
+        let pushed_branch = with_branch.then_some(branch.as_str());
+        match push(
+            repo,
+            options.remote,
+            pushed_branch,
+            &release.tag,
+            &release.commit,
+        ) {
+            Pushed::Yes => {}
+            // The local release predates this run; it stays as it is.
+            Pushed::No(error) => return Err(error),
+            Pushed::Unknown { push, lookup } => {
+                return Err(ReleaseError::PushUnknown {
+                    tag: release.tag.clone(),
+                    remote: options.remote.to_owned(),
+                    push: Box::new(push),
+                    lookup: Box::new(lookup),
+                    drop: drop_commands(&release.tag, with_branch.then_some("HEAD~1")),
+                });
+            }
+        }
+    }
+    let new_release = NewRelease {
+        tag: release.tag.clone(),
+        name: release.tag.clone(),
+        body,
+        prerelease,
+        make_latest: latest,
+    };
+    publish(forge, report, &new_release).await
+}
+
+/// Creates `release` on the forge; on failure the error carries `report` with
+/// everything but the GitHub Release done.
+async fn publish<F: Forge>(
+    forge: &F,
+    mut report: ReleaseReport,
+    release: &NewRelease,
+) -> Result<ReleaseReport, ReleaseError> {
+    match forge.create_release(release).await {
+        Ok(published) => {
+            report.release_created = true;
+            report.release_url = Some(published.url);
+            Ok(report)
+        }
+        Err(source) => {
+            report.status = ReleaseStatus::PublishFailed;
+            Err(ReleaseError::Publish {
+                tag: release.tag.clone(),
+                source,
+                report: Box::new(report),
+            })
+        }
+    }
+}
+
+/// Whether a push reached the remote.
+#[derive(Debug)]
+enum Pushed {
+    Yes,
+    /// The remote is unchanged.
+    No(ReleaseError),
+    /// `git push` failed without saying why, and looking at the remote failed too.
+    Unknown {
+        push: GitError,
+        lookup: GitError,
+    },
+}
+
+fn push<R: Repo>(
+    repo: &R,
+    remote: &str,
+    branch: Option<&str>,
+    tag: &str,
+    tagged: &CommitId,
+) -> Pushed {
+    match repo.push_atomic(remote, branch, tag) {
+        Ok(PushOutcome::Pushed) => Pushed::Yes,
+        Ok(PushOutcome::Rejected {
+            reason: PushRejection::Stale,
+            message,
+        }) => Pushed::No(ReleaseError::PushStale { message }),
+        Ok(PushOutcome::Rejected {
+            reason: PushRejection::Remote,
+            message,
+        }) => Pushed::No(ReleaseError::PushRefused { message }),
+        Err(error) => after_push_error(error, repo.remote_tag(remote, tag), tagged),
+    }
+}
+
+/// After `git push` failed without a per-ref verdict (e.g. the connection dropped, or a
+/// second push URL failed). The push is atomic, so the tag on the remote tells whether
+/// it went through: at `tagged` it did, otherwise nothing changed.
+fn after_push_error(
+    push: GitError,
+    lookup: Result<Option<CommitId>, GitError>,
+    tagged: &CommitId,
+) -> Pushed {
+    match lookup {
+        Ok(Some(commit)) if commit == *tagged => Pushed::Yes,
+        Ok(_) => Pushed::No(ReleaseError::Push(push)),
+        Err(lookup) => Pushed::Unknown { push, lookup },
+    }
+}
+
+fn push_step(branch: Option<&str>, tag: &str, remote: &str) -> String {
+    match branch {
+        Some(branch) => format!("push `{branch}` and `{tag}` to `{remote}` atomically"),
+        None => format!("push `{tag}` to `{remote}`"),
+    }
 }
 
 fn create_step(tag: &str, prerelease: bool, latest: bool) -> String {
@@ -432,6 +610,15 @@ fn create_step(tag: &str, prerelease: bool, latest: bool) -> String {
         if prerelease { "prerelease" } else { "stable" },
         if latest { "latest" } else { "not latest" }
     )
+}
+
+/// Shell commands that drop a local release: delete `tag`, and move the branch back to
+/// `reset_to` if a release commit was made.
+fn drop_commands(tag: &str, reset_to: Option<&str>) -> String {
+    match reset_to {
+        Some(commit) => format!("`git tag --delete {tag} && git reset --keep {commit}`"),
+        None => format!("`git tag --delete {tag}`"),
+    }
 }
 
 /// The GitHub Release body: the rendered release entry, as in `gregor plan`.
@@ -449,31 +636,48 @@ struct Undo<'a> {
 }
 
 impl Undo<'_> {
-    /// Undoes everything and returns `error`, or [`ReleaseError::UndoFailed`].
+    /// Undoes everything and returns `error`, wrapped to say so.
     fn fail<R: Repo>(&self, repo: &R, root: &Path, error: ReleaseError) -> ReleaseError {
-        match self.run(repo, root) {
-            Ok(()) => error,
-            Err(undo) => ReleaseError::UndoFailed {
+        let undo = self.run(repo, root);
+        if undo.is_empty() {
+            ReleaseError::Undone {
                 error: Box::new(error),
-                undo: Box::new(undo),
-            },
+            }
+        } else {
+            ReleaseError::UndoFailed {
+                error: Box::new(error),
+                undo,
+            }
         }
     }
 
-    fn run<R: Repo>(&self, repo: &R, root: &Path) -> Result<(), ReleaseError> {
-        if let Some(tag) = &self.tag {
-            repo.delete_tag(tag)?;
+    /// Runs every step, also after one failed; returns the failures.
+    fn run<R: Repo>(&self, repo: &R, root: &Path) -> Vec<ReleaseError> {
+        let mut errors = Vec::new();
+        if let Some(tag) = &self.tag
+            && let Err(error) = repo.delete_tag(tag)
+        {
+            errors.push(error.into());
         }
         // Also unstages files whose commit failed.
-        if self.committed || !self.uncommitted.is_empty() {
-            repo.reset_keep(&self.original)?;
+        if (self.committed || !self.uncommitted.is_empty())
+            && let Err(error) = repo.reset_keep(&self.original)
+        {
+            errors.push(error.into());
         }
         for change in &self.uncommitted {
             let path = root.join(&change.path);
-            fs::write(&path, &change.before)
-                .map_err(|source| ReleaseError::Write { path, source })?;
+            if let Err(source) = fs::write(&path, &change.before) {
+                errors.push(ReleaseError::Write { path, source });
+            }
         }
-        Ok(())
+        errors
+    }
+
+    /// Commands that undo the local release by hand.
+    fn commands(&self) -> String {
+        let tag = self.tag.as_deref().unwrap_or_default();
+        drop_commands(tag, self.committed.then_some(self.original.0.as_str()))
     }
 }
 
@@ -511,5 +715,68 @@ mod tests {
             .map(|tag| make_latest(&releases, &release(tag).version));
 
         assert_eq!(latest, [false, true, true, false, true]);
+    }
+
+    fn git_error(message: &str) -> GitError {
+        GitError::Command {
+            args: "push".into(),
+            stderr: message.into(),
+        }
+    }
+
+    #[test]
+    fn a_failed_push_counts_as_pushed_only_when_the_remote_has_the_tag_at_the_commit() {
+        let tagged = CommitId("aaaa".into());
+        let lookups = [
+            Ok(Some(CommitId("aaaa".into()))),
+            Ok(Some(CommitId("bbbb".into()))),
+            Ok(None),
+            Err(git_error("cannot reach the remote")),
+        ];
+
+        let outcomes: Vec<String> = lookups
+            .into_iter()
+            .map(
+                |lookup| match after_push_error(git_error("timeout"), lookup, &tagged) {
+                    Pushed::Yes => "pushed".to_owned(),
+                    Pushed::No(error) => format!("not pushed: {error}"),
+                    Pushed::Unknown { push, lookup } => format!("unknown: {push}; {lookup}"),
+                },
+            )
+            .collect();
+
+        assert_eq!(
+            outcomes,
+            [
+                "pushed",
+                "not pushed: pushing the release failed: `git push` failed: timeout",
+                "not pushed: pushing the release failed: `git push` failed: timeout",
+                "unknown: `git push` failed: timeout; `git push` failed: cannot reach the remote",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_undo_reports_every_failure() {
+        let error = ReleaseError::UndoFailed {
+            error: Box::new(ReleaseError::PushRefused {
+                message: "HEAD:refs/heads/main [remote rejected]".into(),
+            }),
+            undo: vec![
+                ReleaseError::Git(git_error("tag busy")),
+                ReleaseError::Write {
+                    path: PathBuf::from("gradle.properties"),
+                    source: io::Error::other("disk full"),
+                },
+            ],
+        };
+
+        assert_eq!(
+            error.to_string(),
+            "the remote refused the push (branch protection?)\n\
+             HEAD:refs/heads/main [remote rejected]\n\
+             Undoing the local release changes failed: `git push` failed: tag busy; cannot \
+             write gradle.properties: disk full"
+        );
     }
 }

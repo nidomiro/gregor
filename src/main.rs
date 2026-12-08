@@ -9,11 +9,14 @@ use gregor::changelog;
 use gregor::ci::{self, GitHubActions};
 use gregor::config::{self, Config, ConfigError};
 use gregor::context::{Context, NextRelease};
+use gregor::forge::Forge as _;
 use gregor::forge::github::{GitHub, RepoSlug};
-use gregor::git::{GitCli, Repo as _};
+use gregor::git::{GitCli, Repo as _, redact_credentials};
 use gregor::planner::PlanOutcome;
-use gregor::publish::{self, ReleaseOptions};
-use gregor::report::{self, BumpReport, PlanReport, PlannedRelease, ReleaseStatus};
+use gregor::publish::{self, ReleaseError, ReleaseOptions};
+use gregor::report::{
+    self, BumpReport, PlanReport, PlannedRelease, PublishedRef, ReleaseReport, ReleaseStatus,
+};
 use gregor::version::STABLE;
 
 /// Versions and releases applications in git repositories based on Conventional Commits.
@@ -147,6 +150,7 @@ fn plan(cli: &Cli, args: &PlanArgs) -> anyhow::Result<()> {
     let context = load_context(cli, &repo, &config)?;
     let channel = &args.release.channel;
     let mut warnings: Vec<String> = context.warnings().iter().map(ToString::to_string).collect();
+    let mut already_released = None;
     let release = match context.next(channel, args.release.release_as.clone())? {
         NextRelease::Planned(plan) => {
             warnings.extend(plan.warnings.iter().map(ToString::to_string));
@@ -154,10 +158,20 @@ fn plan(cli: &Cli, args: &PlanArgs) -> anyhow::Result<()> {
             let entry = context.planned_entry(&plan, today());
             Some(PlannedRelease::new(&plan, entry, &file_changes))
         }
-        NextRelease::Tagged(tagged) => {
-            let entry = context.released_entry(&tagged.release)?;
-            Some(PlannedRelease::tagged(&tagged, entry))
-        }
+        NextRelease::Tagged(tagged) => match published_url(cli, &context, &tagged.release.tag)? {
+            Some(url) => {
+                already_released = Some(PublishedRef {
+                    version: tagged.release.version.to_string(),
+                    tag: tagged.release.tag.clone(),
+                    url,
+                });
+                None
+            }
+            None => {
+                let entry = context.released_entry(&tagged.release)?;
+                Some(PlannedRelease::tagged(&tagged, entry))
+            }
+        },
         NextRelease::Nothing => None,
     };
     print_warnings(&warnings);
@@ -166,6 +180,7 @@ fn plan(cli: &Cli, args: &PlanArgs) -> anyhow::Result<()> {
         channel: channel.clone(),
         sha: context.head().0.clone(),
         release,
+        already_released,
         warnings,
     };
     let stdout = match cli.output.unwrap_or(OutputFormat::Text) {
@@ -184,16 +199,37 @@ fn plan(cli: &Cli, args: &PlanArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// URL of the GitHub Release for `tag` when a token is set and `origin` is on GitHub;
+/// `None` when it does not exist or gregor cannot ask.
+fn published_url(
+    cli: &Cli,
+    context: &Context<'_, GitCli>,
+    tag: &str,
+) -> anyhow::Result<Option<String>> {
+    let (Some(token), Some(slug)) = (env_github_token(), context.github()) else {
+        verbose(
+            cli,
+            &format!("no GitHub token or repository; not checking whether `{tag}` is released"),
+        );
+        return Ok(None);
+    };
+    let slug = slug.clone();
+    let found = runtime()?.block_on(async {
+        let forge = github_forge(token, slug)?;
+        anyhow::Ok(forge.find_release(tag).await?)
+    })?;
+    Ok(found.map(|release| release.url))
+}
+
 fn release(cli: &Cli, args: &ReleaseCommandArgs) -> anyhow::Result<()> {
     let (repo, config) = open(cli)?;
     // Everything the GitHub Release needs is checked before anything is written.
-    let token = github_token()?;
+    let token = env_github_token().ok_or_else(|| {
+        anyhow!("creating the GitHub Release needs an API token; set GITHUB_TOKEN (or GH_TOKEN)")
+    })?;
     let slug = github_repository(&repo, &args.remote)?;
     verbose(cli, &format!("GitHub Releases of {}", slug.web_url()));
     let context = load_context(cli, &repo, &config)?;
-    let api = std::env::var("GITHUB_API_URL")
-        .ok()
-        .filter(|url| !url.is_empty());
     let options = ReleaseOptions {
         channel: &args.channel,
         release_as: args.release_as.clone(),
@@ -203,17 +239,20 @@ fn release(cli: &Cli, args: &ReleaseCommandArgs) -> anyhow::Result<()> {
         dry_run: args.dry_run,
         date: today(),
     };
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| anyhow!("cannot start the async runtime: {error}"))?;
-    let report = runtime.block_on(async {
-        let forge = match &api {
-            Some(url) => GitHub::with_base_uri(token, slug, url)?,
-            None => GitHub::new(token, slug)?,
-        };
-        anyhow::Ok(publish::release(&context, &repo, repo.root(), &config, &forge, &options).await?)
+    let result = runtime()?.block_on(async {
+        let forge = github_forge(token, slug)?;
+        anyhow::Ok(publish::release(&context, &repo, repo.root(), &config, &forge, &options).await)
     })?;
+    let report = match result {
+        Ok(report) => report,
+        Err(error) => {
+            // Pushed without a GitHub Release: later steps must see what exists.
+            if let ReleaseError::Publish { report, .. } = &error {
+                write_release_ci(report)?;
+            }
+            return Err(error.into());
+        }
+    };
     print_warnings(&report.warnings);
     let stdout = match cli.output.unwrap_or(OutputFormat::Text) {
         OutputFormat::Text => report::render_release_text(&report),
@@ -222,9 +261,7 @@ fn release(cli: &Cli, args: &ReleaseCommandArgs) -> anyhow::Result<()> {
     };
     // CI files first: when writing them fails, nothing reads as a successful release.
     if !report.dry_run {
-        let actions = GitHubActions::from_env();
-        actions.write_outputs(&ci::release_outputs(&report))?;
-        actions.write_summary(&report::render_release_markdown(&report))?;
+        write_release_ci(&report)?;
     }
     if report.status == ReleaseStatus::NothingToRelease && args.fail_if_empty {
         return Err(nothing_to_release(&args.channel));
@@ -233,20 +270,42 @@ fn release(cli: &Cli, args: &ReleaseCommandArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn write_release_ci(report: &ReleaseReport) -> anyhow::Result<()> {
+    let actions = GitHubActions::from_env();
+    actions.write_outputs(&ci::release_outputs(report))?;
+    actions.write_summary(&report::render_release_markdown(report))?;
+    Ok(())
+}
+
 fn nothing_to_release(channel: &str) -> anyhow::Error {
     anyhow!("nothing to release in channel `{channel}` (--fail-if-empty)")
 }
 
 /// The API token for GitHub: `GITHUB_TOKEN`, else `GH_TOKEN`.
-fn github_token() -> anyhow::Result<String> {
+fn env_github_token() -> Option<String> {
     ["GITHUB_TOKEN", "GH_TOKEN"]
         .into_iter()
         .find_map(|key| std::env::var(key).ok().filter(|token| !token.is_empty()))
-        .ok_or_else(|| {
-            anyhow!(
-                "creating the GitHub Release needs an API token; set GITHUB_TOKEN (or GH_TOKEN)"
-            )
-        })
+}
+
+/// Runtime for the commands that talk to GitHub.
+fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| anyhow!("cannot start the async runtime: {error}"))
+}
+
+/// Client for `GITHUB_API_URL` (set by GitHub Actions), else api.github.com. Must be
+/// called within the [`runtime`].
+fn github_forge(token: String, slug: RepoSlug) -> anyhow::Result<GitHub> {
+    let api = std::env::var("GITHUB_API_URL")
+        .ok()
+        .filter(|url| !url.is_empty());
+    Ok(match api {
+        Some(url) => GitHub::with_base_uri(token, slug, &url)?,
+        None => GitHub::new(token, slug)?,
+    })
 }
 
 /// The GitHub repository named by the fetch URL of `remote`.
@@ -256,8 +315,9 @@ fn github_repository(repo: &GitCli, remote: &str) -> anyhow::Result<RepoSlug> {
         .ok_or_else(|| anyhow!("there is no remote `{remote}` to release to"))?;
     RepoSlug::from_remote_url(&url).map_err(|_| {
         anyhow!(
-            "remote `{remote}` ({url}) is not a GitHub repository; gregor release creates \
-             GitHub Releases"
+            "remote `{remote}` ({}) is not a GitHub repository; gregor release creates \
+             GitHub Releases",
+            redact_credentials(&url)
         )
     })
 }

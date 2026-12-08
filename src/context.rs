@@ -331,7 +331,7 @@ impl<'a, R: Repo> Context<'a, R> {
             .map(|release| (*release, false));
         if found.is_none() {
             for release in candidates.iter().filter(|release| !release.reachable) {
-                if self.is_release_commit_of_head(release)? {
+                if self.is_release_commit_on(&self.head, release)? {
                     found = Some((*release, true));
                     break;
                 }
@@ -350,13 +350,17 @@ impl<'a, R: Repo> Context<'a, R> {
     }
 
     /// Whether `release` is tagged at a gregor release commit for its version whose only
-    /// parent is `HEAD`.
-    fn is_release_commit_of_head(&self, release: &Release) -> Result<bool, ContextError> {
-        if !self.repo.is_ancestor(&self.head, &release.commit)? {
+    /// parent is `parent`.
+    pub fn is_release_commit_on(
+        &self,
+        parent: &CommitId,
+        release: &Release,
+    ) -> Result<bool, ContextError> {
+        if !self.repo.is_ancestor(parent, &release.commit)? {
             return Ok(false);
         }
-        // With `HEAD` an ancestor, a single commit in `HEAD..commit` has `HEAD` as parent.
-        let commits = self.repo.commits(Some(&self.head), &release.commit)?;
+        // With `parent` an ancestor, a single commit in `parent..commit` has it as parent.
+        let commits = self.repo.commits(Some(parent), &release.commit)?;
         Ok(match &commits[..] {
             [commit] => matches!(
                 parse_commit(commit),
