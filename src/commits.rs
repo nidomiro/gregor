@@ -46,6 +46,9 @@ pub struct Change {
     pub pull_request: Option<u64>,
     /// Version from a `Release-As` footer.
     pub release_as: Option<semver::Version>,
+    /// Value of a `Release-As` footer that is not a plain `major.minor.patch` version.
+    /// Ignored for versioning; the planner reports it as a warning.
+    pub invalid_release_as: Option<String>,
 }
 
 /// How gregor interprets a commit.
@@ -59,16 +62,21 @@ pub enum ParsedCommit {
     /// A commit with more than one parent. Skipped; its parents' commits count
     /// individually.
     Merge(CommitId),
-    /// Not a Conventional Commit, or one with a `Release-As` footer that is not a plain
-    /// `major.minor.patch` version.
+    /// Not a Conventional Commit.
     NonConventional { commit: CommitId, subject: String },
 }
 
 /// Interprets a commit, in this order: merge commit, release commit, Conventional Commit.
 ///
-/// Footers (`BREAKING CHANGE`, `Release-As`) count only in the trailing footer block, the
-/// last paragraph of the message, never in body prose. Squash commits carry whole PR
-/// descriptions as body, where a `BREAKING CHANGE:` paragraph in the middle is prose.
+/// Footers (`BREAKING CHANGE`, `Release-As`) count only in the trailing footer block, never
+/// in body prose: squash commits carry whole PR descriptions as body, where a
+/// `BREAKING CHANGE:` paragraph in the middle is prose. The footer block is the longest run
+/// of trailing paragraphs in which every line is a footer line (`Token: value`,
+/// `Token #value`, `BREAKING CHANGE: value`; tokens are letters, digits, and hyphens).
+/// Footer values span one line. A paragraph with any other line belongs to the body, but a
+/// last paragraph like `Note: see the docs` is a footer, as the spec defines.
+///
+/// With several `Release-As` footers the last one wins.
 pub fn parse_commit(raw: &RawCommit) -> ParsedCommit {
     if raw.parent_count > 1 {
         return ParsedCommit::Merge(raw.id.clone());
@@ -80,41 +88,38 @@ pub fn parse_commit(raw: &RawCommit) -> ParsedCommit {
         };
     }
     let (subject, paragraphs) = split_message(&raw.message);
-    let non_conventional = || ParsedCommit::NonConventional {
-        commit: raw.id.clone(),
-        subject: subject.to_owned(),
+    let Ok(commit) = git_conventional::Commit::parse(subject) else {
+        return ParsedCommit::NonConventional {
+            commit: raw.id.clone(),
+            subject: subject.to_owned(),
+        };
     };
 
-    // git-conventional takes the first footer-like paragraph as the start of the footers,
-    // even in the middle of the body. Hand it only the subject and the last paragraph and
-    // check whether that paragraph is a footer block.
-    let with_last = paragraphs.last().map(|last| format!("{subject}\n\n{last}"));
-    let footer_parse = with_last
-        .as_deref()
-        .and_then(|message| git_conventional::Commit::parse(message).ok())
-        .filter(|commit| commit.body().is_none() && !commit.footers().is_empty());
-    let (commit, body_paragraphs) = match footer_parse {
-        Some(commit) => (commit, &paragraphs[..paragraphs.len() - 1]),
-        None => match git_conventional::Commit::parse(subject) {
-            Ok(commit) => (commit, &paragraphs[..]),
-            Err(_) => return non_conventional(),
-        },
-    };
+    let body_len = paragraphs
+        .iter()
+        .rposition(|paragraph| !paragraph.iter().all(|line| footer(line).is_some()))
+        .map_or(0, |last_body| last_body + 1);
+    let (body, footers) = paragraphs.split_at(body_len);
 
     let mut release_as = None;
+    let mut invalid_release_as = None;
     let mut breaking_description = None;
-    for footer in commit.footers() {
-        if footer.token() == "Release-As" {
-            match plain_version(footer.value()) {
-                Some(version) => release_as = Some(version),
-                None => return non_conventional(),
-            }
-        } else if footer.breaking() && breaking_description.is_none() {
-            breaking_description = Some(footer.value().to_owned());
+    for (token, value) in footers.iter().flatten().filter_map(|line| footer(line)) {
+        if token.eq_ignore_ascii_case("Release-As") {
+            release_as = plain_version(value);
+            invalid_release_as = release_as.is_none().then(|| value.to_owned());
+        } else if (token == "BREAKING CHANGE" || token == "BREAKING-CHANGE")
+            && breaking_description.is_none()
+        {
+            breaking_description = Some(value.to_owned());
         }
     }
     let (description, pull_request) = split_pull_request(commit.description());
-    let body = body_paragraphs.join("\n\n");
+    let body = body
+        .iter()
+        .map(|paragraph| paragraph.join("\n"))
+        .collect::<Vec<_>>()
+        .join("\n\n");
 
     ParsedCommit::Change(Change {
         commit: raw.id.clone(),
@@ -126,6 +131,7 @@ pub fn parse_commit(raw: &RawCommit) -> ParsedCommit {
         breaking_description,
         pull_request,
         release_as,
+        invalid_release_as,
     })
 }
 
@@ -140,26 +146,44 @@ fn release_trailer(message: &str) -> Option<&str> {
     })
 }
 
-/// Subject line and the paragraphs after it, each with its lines joined by `\n`.
-fn split_message(message: &str) -> (&str, Vec<String>) {
+/// Subject line and the paragraphs after it, as lines without trailing whitespace.
+fn split_message(message: &str) -> (&str, Vec<Vec<&str>>) {
     let mut lines = message.trim().lines();
     let subject = lines.next().unwrap_or_default().trim_end();
     let mut paragraphs = Vec::new();
-    let mut current: Vec<&str> = Vec::new();
+    let mut current = Vec::new();
     for line in lines {
         if line.trim().is_empty() {
             if !current.is_empty() {
-                paragraphs.push(current.join("\n"));
-                current.clear();
+                paragraphs.push(std::mem::take(&mut current));
             }
         } else {
             current.push(line.trim_end());
         }
     }
     if !current.is_empty() {
-        paragraphs.push(current.join("\n"));
+        paragraphs.push(current);
     }
     (subject, paragraphs)
+}
+
+/// Token and value of a footer line: `Token: value`, `Token #value`, or
+/// `BREAKING CHANGE: value`.
+fn footer(line: &str) -> Option<(&str, &str)> {
+    let token_len = if line.starts_with("BREAKING CHANGE") {
+        "BREAKING CHANGE".len()
+    } else {
+        line.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))?
+    };
+    if token_len == 0 {
+        return None;
+    }
+    let (token, rest) = line.split_at(token_len);
+    let value = rest
+        .strip_prefix(": ")
+        .or_else(|| rest.strip_prefix(" #"))?
+        .trim();
+    (!value.is_empty()).then_some((token, value))
 }
 
 /// Splits GitHub's ` (#N)` suffix off a description.
@@ -176,7 +200,7 @@ fn split_pull_request(description: &str) -> (&str, Option<u64>) {
 
 /// A `major.minor.patch` version without pre-release or build metadata.
 fn plain_version(value: &str) -> Option<semver::Version> {
-    let version = semver::Version::parse(value.trim()).ok()?;
+    let version = semver::Version::parse(value).ok()?;
     (version.pre.is_empty() && version.build.is_empty()).then_some(version)
 }
 
@@ -215,6 +239,7 @@ mod tests {
                     breaking_description: None,
                     pull_request: Some(42),
                     release_as: None,
+                    invalid_release_as: None,
                 }),
                 ParsedCommit::Change(Change {
                     commit: CommitId("c1".into()),
@@ -226,6 +251,7 @@ mod tests {
                     breaking_description: None,
                     pull_request: None,
                     release_as: None,
+                    invalid_release_as: None,
                 }),
                 ParsedCommit::Change(Change {
                     commit: CommitId("c1".into()),
@@ -237,6 +263,7 @@ mod tests {
                     breaking_description: None,
                     pull_request: None,
                     release_as: None,
+                    invalid_release_as: None,
                 }),
                 ParsedCommit::Change(Change {
                     commit: CommitId("c1".into()),
@@ -248,17 +275,19 @@ mod tests {
                     breaking_description: None,
                     pull_request: None,
                     release_as: None,
+                    invalid_release_as: None,
                 }),
             ]
         );
     }
 
     #[test]
-    fn detects_breaking_changes_from_bang_and_trailing_footer() {
+    fn detects_breaking_changes_from_bang_and_trailing_footer_block() {
         let messages = [
             "feat!: drop v1 API",
             "feat: new config\n\nBody text.\n\nBREAKING CHANGE: `foo` is gone\nRefs: #12",
             "fix: parser\n\nBREAKING-CHANGE: stricter input",
+            "fix: parser\n\nBody.\n\nBREAKING CHANGE: gone\n\nCo-authored-by: A <a@b.c>",
         ];
         assert_eq!(
             messages.map(|message| parse_commit(&raw("c1", message))),
@@ -273,6 +302,7 @@ mod tests {
                     breaking_description: None,
                     pull_request: None,
                     release_as: None,
+                    invalid_release_as: None,
                 }),
                 ParsedCommit::Change(Change {
                     commit: CommitId("c1".into()),
@@ -284,6 +314,7 @@ mod tests {
                     breaking_description: Some("`foo` is gone".into()),
                     pull_request: None,
                     release_as: None,
+                    invalid_release_as: None,
                 }),
                 ParsedCommit::Change(Change {
                     commit: CommitId("c1".into()),
@@ -295,6 +326,19 @@ mod tests {
                     breaking_description: Some("stricter input".into()),
                     pull_request: None,
                     release_as: None,
+                    invalid_release_as: None,
+                }),
+                ParsedCommit::Change(Change {
+                    commit: CommitId("c1".into()),
+                    kind: "fix".into(),
+                    scope: None,
+                    description: "parser".into(),
+                    body: Some("Body.".into()),
+                    breaking: true,
+                    breaking_description: Some("gone".into()),
+                    pull_request: None,
+                    release_as: None,
+                    invalid_release_as: None,
                 }),
             ]
         );
@@ -302,27 +346,79 @@ mod tests {
 
     #[test]
     fn ignores_footer_like_prose_in_the_body() {
-        let message = "feat: batching (#7)\n\n\
-                       Adds a batching API.\n\n\
-                       BREAKING CHANGE: none, the old API keeps working.\n\n\
-                       Thanks for reviewing!\n";
+        let messages = [
+            "feat: batching (#7)\n\n\
+             Adds a batching API.\n\n\
+             BREAKING CHANGE: none, the old API keeps working.\n\n\
+             Thanks for reviewing!\n",
+            "feat: batching\n\nBREAKING CHANGE: none\nthe old API keeps working.",
+            "feat: batching\n\nAdds a batching API.\n\nNote: see the docs",
+        ];
+        assert_eq!(
+            messages.map(|message| parse_commit(&raw("c1", message))),
+            [
+                ParsedCommit::Change(Change {
+                    commit: CommitId("c1".into()),
+                    kind: "feat".into(),
+                    scope: None,
+                    description: "batching".into(),
+                    body: Some(
+                        "Adds a batching API.\n\n\
+                         BREAKING CHANGE: none, the old API keeps working.\n\n\
+                         Thanks for reviewing!"
+                            .into()
+                    ),
+                    breaking: false,
+                    breaking_description: None,
+                    pull_request: Some(7),
+                    release_as: None,
+                    invalid_release_as: None,
+                }),
+                ParsedCommit::Change(Change {
+                    commit: CommitId("c1".into()),
+                    kind: "feat".into(),
+                    scope: None,
+                    description: "batching".into(),
+                    body: Some("BREAKING CHANGE: none\nthe old API keeps working.".into()),
+                    breaking: false,
+                    breaking_description: None,
+                    pull_request: None,
+                    release_as: None,
+                    invalid_release_as: None,
+                }),
+                ParsedCommit::Change(Change {
+                    commit: CommitId("c1".into()),
+                    kind: "feat".into(),
+                    scope: None,
+                    description: "batching".into(),
+                    body: Some("Adds a batching API.".into()),
+                    breaking: false,
+                    breaking_description: None,
+                    pull_request: None,
+                    release_as: None,
+                    invalid_release_as: None,
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_crlf_messages() {
+        let message = "feat(api)!: drop v1 (#3)\r\n\r\nBody line one.\r\nLine two.\r\n\r\n\
+                       BREAKING CHANGE: v1 is gone\r\nRelease-As: 2.0.0\r\n";
         assert_eq!(
             parse_commit(&raw("c1", message)),
             ParsedCommit::Change(Change {
                 commit: CommitId("c1".into()),
                 kind: "feat".into(),
-                scope: None,
-                description: "batching".into(),
-                body: Some(
-                    "Adds a batching API.\n\n\
-                     BREAKING CHANGE: none, the old API keeps working.\n\n\
-                     Thanks for reviewing!"
-                        .into()
-                ),
-                breaking: false,
-                breaking_description: None,
-                pull_request: Some(7),
-                release_as: None,
+                scope: Some("api".into()),
+                description: "drop v1".into(),
+                body: Some("Body line one.\nLine two.".into()),
+                breaking: true,
+                breaking_description: Some("v1 is gone".into()),
+                pull_request: Some(3),
+                release_as: Some(semver::Version::new(2, 0, 0)),
+                invalid_release_as: None,
             })
         );
     }
@@ -346,16 +442,18 @@ mod tests {
                 breaking_description: None,
                 pull_request: None,
                 release_as: None,
+                invalid_release_as: None,
             })
         );
     }
 
     #[test]
-    fn reads_release_as_footer_and_rejects_non_plain_versions() {
+    fn reads_release_as_footer_and_keeps_invalid_values_aside() {
         let messages = [
             "chore: prepare 2.0\n\nRelease-As: 2.0.0",
             "chore: prepare 2.0\n\nRelease-As: 2.0.0-rc.1",
-            "chore: prepare 2.0\n\nRelease-As: two",
+            "chore: prepare 2.0\n\nrelease-as: two",
+            "chore: prepare 3.0\n\nRelease-As: 2.0.0\n\nRelease-As: 3.0.0",
         ];
         assert_eq!(
             messages.map(|message| parse_commit(&raw("c1", message))),
@@ -370,15 +468,44 @@ mod tests {
                     breaking_description: None,
                     pull_request: None,
                     release_as: Some(semver::Version::new(2, 0, 0)),
+                    invalid_release_as: None,
                 }),
-                ParsedCommit::NonConventional {
+                ParsedCommit::Change(Change {
                     commit: CommitId("c1".into()),
-                    subject: "chore: prepare 2.0".into(),
-                },
-                ParsedCommit::NonConventional {
+                    kind: "chore".into(),
+                    scope: None,
+                    description: "prepare 2.0".into(),
+                    body: None,
+                    breaking: false,
+                    breaking_description: None,
+                    pull_request: None,
+                    release_as: None,
+                    invalid_release_as: Some("2.0.0-rc.1".into()),
+                }),
+                ParsedCommit::Change(Change {
                     commit: CommitId("c1".into()),
-                    subject: "chore: prepare 2.0".into(),
-                },
+                    kind: "chore".into(),
+                    scope: None,
+                    description: "prepare 2.0".into(),
+                    body: None,
+                    breaking: false,
+                    breaking_description: None,
+                    pull_request: None,
+                    release_as: None,
+                    invalid_release_as: Some("two".into()),
+                }),
+                ParsedCommit::Change(Change {
+                    commit: CommitId("c1".into()),
+                    kind: "chore".into(),
+                    scope: None,
+                    description: "prepare 3.0".into(),
+                    body: None,
+                    breaking: false,
+                    breaking_description: None,
+                    pull_request: None,
+                    release_as: Some(semver::Version::new(3, 0, 0)),
+                    invalid_release_as: None,
+                }),
             ]
         );
     }

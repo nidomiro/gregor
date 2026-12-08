@@ -84,6 +84,9 @@ pub struct ReleasePlan {
 pub enum PlanWarning {
     /// A commit since the baseline that is left out of bump and changelog.
     NonConventional { commit: CommitId, subject: String },
+    /// A `Release-As` footer since the baseline that is not a plain `major.minor.patch`
+    /// version; the footer is ignored, the commit still counts.
+    InvalidReleaseAs { commit: CommitId, value: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -109,11 +112,13 @@ pub enum PlanError {
     StrayReleaseCommit { commit: CommitId, version: String },
     #[error("Release-As {0} must be a plain `major.minor.patch` version")]
     ReleaseAsNotPlain(semver::Version),
-    #[error("Release-As {version} must be greater than the last stable release {stable}")]
+    #[error("Release-As {version} must be greater than the latest reachable release {latest}")]
     ReleaseAsNotGreater {
         version: semver::Version,
-        stable: ReleaseVersion,
+        latest: ReleaseVersion,
     },
+    #[error("Release-As {version} exceeds the {max} bump this branch allows")]
+    ReleaseAsExceedsMaxBump { version: semver::Version, max: Bump },
 }
 
 /// Computes the next release (§3.3).
@@ -186,13 +191,31 @@ pub fn plan(input: &PlanInput) -> Result<PlanOutcome, PlanError> {
         if !version.pre.is_empty() || !version.build.is_empty() {
             return Err(PlanError::ReleaseAsNotPlain(version.clone()));
         }
-        if let Some(stable) = &anchors.stable
-            && version <= stable.version.base()
+        // A plain version above the latest reachable release is above `S` and at least the
+        // base of the pre-release line above `S`.
+        let latest = releases
+            .iter()
+            .filter(|r| r.reachable)
+            .max_by(|a, b| a.version.cmp(&b.version));
+        if let Some(latest) = latest
+            && *version <= latest.version.to_semver()
         {
             return Err(PlanError::ReleaseAsNotGreater {
                 version: version.clone(),
-                stable: stable.version.clone(),
+                latest: latest.version.clone(),
             });
+        }
+        if let Some(max) = request.max_bump {
+            let limit = match &stable_base {
+                Some(stable) => max.apply(stable),
+                None => config.release.initial_version.clone(),
+            };
+            if *version > limit {
+                return Err(PlanError::ReleaseAsExceedsMaxBump {
+                    version: version.clone(),
+                    max,
+                });
+            }
         }
     }
 
@@ -200,7 +223,15 @@ pub fn plan(input: &PlanInput) -> Result<PlanOutcome, PlanError> {
     let mut warnings = Vec::new();
     for parsed in since_baseline.iter().map(parse_commit) {
         match parsed {
-            ParsedCommit::Change(change) => changes.push(change),
+            ParsedCommit::Change(change) => {
+                if let Some(value) = &change.invalid_release_as {
+                    warnings.push(PlanWarning::InvalidReleaseAs {
+                        commit: change.commit.clone(),
+                        value: value.clone(),
+                    });
+                }
+                changes.push(change);
+            }
             ParsedCommit::NonConventional { commit, subject } => {
                 warnings.push(PlanWarning::NonConventional { commit, subject });
             }
@@ -316,6 +347,7 @@ mod tests {
             breaking_description: None,
             pull_request: None,
             release_as: None,
+            invalid_release_as: None,
         }
     }
 
@@ -614,6 +646,7 @@ mod tests {
         let fix = commit("c1", "fix: crash");
         let docs = commit("c1", "docs: typo");
         let footer = commit("c2", "chore: prepare 2.0\n\nRelease-As: 2.0.0");
+        let newer_footer = commit("c3", "chore: prepare 3.0\n\nRelease-As: 3.0.0");
         let cases = [
             (
                 Channel::Stable,
@@ -654,6 +687,18 @@ mod tests {
             ),
             (
                 Channel::Stable,
+                None,
+                vec![newer_footer.clone(), fix.clone(), footer.clone()],
+                Ok("v3.0.0"),
+            ),
+            (
+                Channel::Stable,
+                None,
+                vec![footer.clone(), fix.clone(), newer_footer],
+                Ok("v2.0.0"),
+            ),
+            (
+                Channel::Stable,
                 Some("3.0.0"),
                 vec![footer, fix.clone()],
                 Ok("v3.0.0"),
@@ -661,17 +706,11 @@ mod tests {
             (
                 Channel::Stable,
                 Some("1.0.0"),
-                vec![fix.clone()],
+                vec![fix],
                 Err(PlanError::ReleaseAsNotGreater {
                     version: semver("1.0.0"),
-                    stable: ReleaseVersion::stable(&semver("1.0.0")),
+                    latest: ReleaseVersion::stable(&semver("1.0.0")),
                 }),
-            ),
-            (
-                Channel::Stable,
-                Some("2.0.0-rc.1"),
-                vec![fix],
-                Err(PlanError::ReleaseAsNotPlain(semver("2.0.0-rc.1"))),
             ),
         ];
 
@@ -696,6 +735,85 @@ mod tests {
     }
 
     #[test]
+    fn release_as_must_not_go_below_the_pre_release_line() {
+        let config = Config::default();
+        let releases = [
+            release("v1.0.0", "c0", true),
+            release("v2.0.0-rc.1", "r1", true),
+        ];
+        let commits = [
+            commit("c2", "fix: crash"),
+            commit(
+                "r1",
+                "chore(release): 2.0.0-rc.1\n\nGregor-Release: 2.0.0-rc.1",
+            ),
+            commit("c1", "feat!: new storage"),
+        ];
+        let cases = [
+            (
+                Channel::Stable,
+                "1.5.0",
+                Err(PlanError::ReleaseAsNotGreater {
+                    version: semver("1.5.0"),
+                    latest: ReleaseVersion::pre(&semver("2.0.0"), "rc", 1),
+                }),
+            ),
+            (Channel::Stable, "2.0.0", Ok("v2.0.0".to_owned())),
+            (pre("rc"), "2.0.0", Ok("v2.0.0-rc.2".to_owned())),
+        ];
+
+        let outcomes = cases.clone().map(|(channel, release_as, _)| {
+            tag(plan(&PlanInput {
+                config: &config,
+                releases: &releases,
+                request: &ReleaseRequest {
+                    channel,
+                    release_as: Some(semver(release_as)),
+                    max_bump: None,
+                },
+                since_stable: &commits,
+                since_baseline: &commits[..1],
+            }))
+        });
+
+        assert_eq!(outcomes, cases.map(|(_, _, expected)| expected));
+    }
+
+    #[test]
+    fn warns_about_invalid_release_as_footer_and_keeps_the_commit() {
+        let config = Config::default();
+        let releases = [release("v1.0.0", "c0", true)];
+        let commits = [commit("c1", "feat: search\n\nRelease-As: 2.0.0-rc.1")];
+
+        let outcome = plan(&PlanInput {
+            config: &config,
+            releases: &releases,
+            request: &request(Channel::Stable),
+            since_stable: &commits,
+            since_baseline: &commits,
+        });
+
+        assert_eq!(
+            outcome,
+            Ok(PlanOutcome::Release(ReleasePlan {
+                version: ReleaseVersion::stable(&semver("1.1.0")),
+                tag: "v1.1.0".into(),
+                previous_stable: Some(release("v1.0.0", "c0", true)),
+                baseline: Some(release("v1.0.0", "c0", true)),
+                bump: Bump::Minor,
+                changes: vec![Change {
+                    invalid_release_as: Some("2.0.0-rc.1".into()),
+                    ..change("c1", "feat", "search")
+                }],
+                warnings: vec![PlanWarning::InvalidReleaseAs {
+                    commit: CommitId("c1".into()),
+                    value: "2.0.0-rc.1".into(),
+                }],
+            }))
+        );
+    }
+
+    #[test]
     fn max_bump_keeps_a_hotfix_branch_in_its_line() {
         let config = Config::default();
         // hotfix/1.0 branched from v1.0.0; main is already at 1.1.0-rc.2.
@@ -704,9 +822,10 @@ mod tests {
             release("v1.1.0-rc.2", "m1", false),
         ];
         let cases = [
-            (commit("h1", "fix: crash"), Ok("v1.0.1".to_owned())),
+            (commit("h1", "fix: crash"), None, Ok("v1.0.1".to_owned())),
             (
                 commit("h1", "feat: search"),
+                None,
                 Err(PlanError::MaxBumpExceeded {
                     bump: Bump::Minor,
                     max: Bump::Patch,
@@ -714,21 +833,43 @@ mod tests {
             ),
             (
                 commit("h1", "fix!: stricter input"),
+                None,
                 Err(PlanError::MaxBumpExceeded {
                     bump: Bump::Major,
                     max: Bump::Patch,
                 }),
             ),
+            (
+                commit("h1", "fix: crash"),
+                Some("1.0.1"),
+                Ok("v1.0.1".to_owned()),
+            ),
+            (
+                commit("h1", "fix: crash"),
+                Some("1.0.2"),
+                Err(PlanError::ReleaseAsExceedsMaxBump {
+                    version: semver("1.0.2"),
+                    max: Bump::Patch,
+                }),
+            ),
+            (
+                commit("h1", "fix: crash\n\nRelease-As: 1.1.0"),
+                None,
+                Err(PlanError::ReleaseAsExceedsMaxBump {
+                    version: semver("1.1.0"),
+                    max: Bump::Patch,
+                }),
+            ),
         ];
 
-        let outcomes = cases.clone().map(|(commit, _)| {
+        let outcomes = cases.clone().map(|(commit, release_as, _)| {
             let commits = [commit];
             tag(plan(&PlanInput {
                 config: &config,
                 releases: &releases,
                 request: &ReleaseRequest {
                     channel: Channel::Stable,
-                    release_as: None,
+                    release_as: release_as.map(semver),
                     max_bump: Some(Bump::Patch),
                 },
                 since_stable: &commits,
@@ -736,7 +877,69 @@ mod tests {
             }))
         });
 
-        assert_eq!(outcomes, cases.map(|(_, expected)| expected));
+        assert_eq!(outcomes, cases.map(|(_, _, expected)| expected));
+    }
+
+    #[test]
+    fn hotfix_merged_back_below_a_higher_pre_release_line() {
+        let config = Config::default();
+        // main released 1.0.0, then 1.1.0-rc.2; hotfix/1.0 released 1.0.1 and was merged
+        // back with a merge commit, so S is 1.0.1 but the rc line 1.1.0 continues.
+        let releases = [
+            release("v1.0.0", "c0", true),
+            release("v1.1.0-rc.1", "r1", true),
+            release("v1.1.0-rc.2", "r2", true),
+            release("v1.0.1", "h2", true),
+        ];
+        let merge = RawCommit {
+            id: CommitId("m1".into()),
+            message: "Merge branch 'hotfix/1.0'".into(),
+            parent_count: 2,
+        };
+        let r2 = commit(
+            "r2",
+            "chore(release): 1.1.0-rc.2\n\nGregor-Release: 1.1.0-rc.2",
+        );
+        let r1 = commit(
+            "r1",
+            "chore(release): 1.1.0-rc.1\n\nGregor-Release: 1.1.0-rc.1",
+        );
+        let c1 = commit("c1", "feat: search");
+        let h1 = commit("h1", "fix: crash");
+        let h2 = commit("h2", "chore(release): 1.0.1\n\nGregor-Release: 1.0.1");
+        // 1.0.1..HEAD: main's commits since the branch point, without the hotfix commits.
+        let since_hotfix = [merge.clone(), r2, r1, c1];
+        let cases = [
+            // rc.2..HEAD: the merge and the hotfix commits.
+            (pre("rc"), vec![merge, h2, h1]),
+            (Channel::Stable, since_hotfix.to_vec()),
+        ];
+
+        let outcomes = cases.map(|(channel, since_baseline)| {
+            summary(plan(&PlanInput {
+                config: &config,
+                releases: &releases,
+                request: &request(channel),
+                since_stable: &since_hotfix,
+                since_baseline: &since_baseline,
+            }))
+        });
+
+        assert_eq!(
+            outcomes,
+            [
+                (
+                    "v1.1.0-rc.3".into(),
+                    Some("v1.1.0-rc.2".into()),
+                    vec!["h1".to_owned()]
+                ),
+                (
+                    "v1.1.0".into(),
+                    Some("v1.0.1".into()),
+                    vec!["c1".to_owned()]
+                ),
+            ]
+        );
     }
 
     #[test]
