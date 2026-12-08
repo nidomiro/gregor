@@ -626,6 +626,34 @@ mod tests {
     }
 
     #[test]
+    fn already_released() {
+        let report = PlanReport {
+            release_planned: false,
+            channel: "stable".into(),
+            sha: "0123456789abcdef".into(),
+            release: None,
+            already_released: Some(PublishedRef {
+                version: "1.1.0".into(),
+                tag: "v1.1.0".into(),
+                url: "https://github.com/acme/widget/releases/tag/v1.1.0".into(),
+            }),
+            warnings: vec![],
+        };
+
+        assert_eq!(
+            (render_plan_text(&report), render_plan_markdown(&report)),
+            (
+                "Already released in channel `stable`: v1.1.0 \
+                 (https://github.com/acme/widget/releases/tag/v1.1.0).\n"
+                    .to_owned(),
+                "# Release plan\n\nAlready released in channel `stable`: \
+                 [v1.1.0](https://github.com/acme/widget/releases/tag/v1.1.0).\n"
+                    .to_owned()
+            )
+        );
+    }
+
+    #[test]
     fn summary_shows_escaped_warnings_also_when_nothing_is_planned() {
         let report = PlanReport {
             release_planned: false,
