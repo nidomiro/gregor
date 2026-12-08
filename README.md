@@ -152,7 +152,7 @@ The outputs are gregor's [step outputs](#ci-outputs): `release_planned`,
 `release_created`, `version`, `tag`, `channel`, `prerelease`, and `sha`. The action also
 puts `gregor` on the `PATH` of later steps, e.g. for
 `gregor changelog --all > CHANGELOG.md` in a build. Pin the action to a major version
-(`@v0`) or an exact release (`@v0.1.0`); it installs the gregor version it was released
+(`@v0`) or an exact release (`@v0.1.0`); it installs the gregor version it was released <!-- gregor:version -->
 with unless you set `version`.
 
 ## CLI reference
@@ -502,6 +502,10 @@ git switch -c hotfix/1.0 v1.0.0
      release.
 7. **Squash merges:** "Pull request title and description" as default commit message,
    see [release notes](#release-notes-as-commits).
+8. **Release assets:** gregor publishes the GitHub Release; artifacts built afterwards
+   (e.g. by a matrix job uploading with `gh release upload`) appear a few minutes later.
+   Keep GitHub's "immutable releases" disabled if later jobs upload assets, since it
+   forbids changing a published release.
 
 ## License
 

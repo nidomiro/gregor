@@ -3,9 +3,15 @@
 # Setup on GitHub:
 # - Environment `release` with required reviewers: the `release` job waits for approval
 #   after `plan` has written the preview to its job summary.
-# - Optional secret `RELEASE_DEPLOY_KEY`: private key of a deploy key with write access
-#   that is on the bypass list of the branch/tag rulesets. Without it, `release` and
-#   `major-tag` push with GITHUB_TOKEN, which only works while `main` is unprotected.
+# - Optional secret `RELEASE_DEPLOY_KEY` (may be a secret of the `release` environment):
+#   private key of a deploy key with write access that is on the bypass list of the
+#   branch ruleset. Without it, `release` pushes with GITHUB_TOKEN, which only works while
+#   `main` is unprotected.
+# - `major-tag` moves `v<major>` with GITHUB_TOKEN: keep `v<major>` tags out of tag
+#   rulesets (or let GitHub Actions bypass them).
+# - The GitHub Release exists before `build` uploads its archives; installs of that
+#   version fail until the upload finished. "Immutable releases" must stay disabled,
+#   because they forbid uploading assets to a published release.
 name: Release
 
 on:
@@ -189,7 +195,6 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: refs/tags/${{ needs.release.outputs.tag }}
-          ssh-key: ${{ secrets.RELEASE_DEPLOY_KEY }}
       - run: |
           major_tag="v${VERSION%%.*}"
           newest="$(git ls-remote --tags --refs origin "refs/tags/$major_tag.*" \

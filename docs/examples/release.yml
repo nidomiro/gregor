@@ -23,7 +23,8 @@ on:
 
 permissions: {}
 
-# One release per branch at a time; a second run waits instead of racing the first.
+# One release per branch at a time; a newer dispatch replaces a still-pending one
+# (GitHub keeps one pending run per group), it never races a running release.
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
