@@ -37,10 +37,10 @@ reads the same commits, but releases differently:
 <!-- gregor:start -->
 ```sh
 # mise (https://mise.jdx.dev)
-mise use github:nidomiro/gregor@0.2.0
+mise use github:nidomiro/gregor@0.3.0
 
 # from source
-cargo install --locked --git https://github.com/nidomiro/gregor --tag v0.2.0
+cargo install --locked --git https://github.com/nidomiro/gregor --tag v0.3.0
 ```
 <!-- gregor:end -->
 
@@ -152,7 +152,7 @@ The outputs are gregor's [step outputs](#ci-outputs): `release_planned`,
 `release_created`, `version`, `tag`, `channel`, `prerelease`, and `sha`. The action also
 puts `gregor` on the `PATH` of later steps, e.g. for
 `gregor changelog --all > CHANGELOG.md` in a build. Pin the action to a commit SHA (as in
-the examples), a major version (`@v0`) or an exact release (`@v0.2.0`); it installs the gregor <!-- gregor:version -->
+the examples), a major version (`@v0`) or an exact release (`@v0.3.0`); it installs the gregor <!-- gregor:version -->
 version it was released with unless you set `version`. The action pins the actions it
 uses itself to commit SHAs, so it also works in repositories that only allow SHA-pinned
 actions.
