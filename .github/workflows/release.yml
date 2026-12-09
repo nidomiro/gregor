@@ -35,7 +35,7 @@ concurrency:
 
 jobs:
   plan:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: read
     outputs:
@@ -63,7 +63,7 @@ jobs:
   release:
     needs: plan
     if: needs.plan.outputs.release_planned == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     environment: release
     permissions:
       contents: write
@@ -185,7 +185,7 @@ jobs:
   major-tag:
     needs: [release, build]
     if: needs.release.outputs.prerelease == 'false'
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-26.04
     permissions:
       contents: write
     env:
