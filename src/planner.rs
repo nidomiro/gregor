@@ -361,6 +361,7 @@ mod tests {
         Change {
             commit: CommitId(id.into()),
             kind: kind.into(),
+            subject: format!("{kind}: {description}"),
             scope: None,
             description: description.into(),
             body: None,
@@ -545,6 +546,7 @@ mod tests {
                 bump: Bump::Major,
                 changes: vec![Change {
                     scope: Some("api".into()),
+                    subject: "feat(api)!: remove v1 endpoints (#12)".into(),
                     breaking: true,
                     pull_request: Some(12),
                     ..change("c2", "feat", "remove v1 endpoints")

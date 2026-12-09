@@ -27,6 +27,7 @@ sections = [
   { title = "Bug Fixes",          types = ["fix"] },
   { title = "Performance",        types = ["perf"] },
 ]
+exclude-commits = []
 
 # no [[files]] by default
 ```
@@ -132,7 +133,23 @@ bump = { feat = "minor", fix = "patch", perf = "patch", deps = "patch", security
 
 ## `[changelog]`
 
-`sections` is the list of sections of a release entry, in output order.
+| Key               | Default   | Meaning |
+|-------------------|-----------|---------|
+| `sections`        | see above | Sections of a release entry, in output order, see below. |
+| `exclude-commits` | `[]`      | Regexes ([`regex` crate syntax](https://docs.rs/regex/latest/regex/#syntax)) matched against the commit subject, the first line of the message. A commit matching any of them is left out of the release notes, including `release-note` commits; it still counts for the version. A match anywhere in the subject counts, so anchor with `^` as needed. |
+
+For example, to hide hand-made release chores and work-in-progress commits:
+
+```toml
+[changelog]
+exclude-commits = ['^chore\(release\):', '\bWIP\b']
+```
+
+gregor's own release commits (`Gregor-Release:` trailer) never appear in release notes.
+
+### `sections`
+
+Each entry is one section of a release entry, in output order.
 
 | Key        | Default | Meaning |
 |------------|---------|---------|

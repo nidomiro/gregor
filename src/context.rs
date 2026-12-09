@@ -383,7 +383,7 @@ impl<'a, R: Repo> Context<'a, R> {
                 prerelease: self.config.is_github_prerelease(&plan.version),
             },
             &plan.changes,
-            &self.config.changelog.sections,
+            &self.config.changelog,
             self.github.as_ref(),
         )
     }
@@ -424,7 +424,7 @@ impl<'a, R: Repo> Context<'a, R> {
                 prerelease: self.config.is_github_prerelease(&release.version),
             },
             &changes(&commits),
-            &self.config.changelog.sections,
+            &self.config.changelog,
             self.github.as_ref(),
         ))
     }
