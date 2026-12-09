@@ -5,10 +5,11 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use jiff::civil::Date;
+use regex::RegexSet;
 use serde::Serialize;
 
 use crate::commits::{Change, RELEASE_NOTE_TYPE, short_hash};
-use crate::config::SectionConfig;
+use crate::config::ChangelogConfig;
 use crate::forge::github::RepoSlug;
 use crate::release::Release;
 use crate::version::ReleaseVersion;
@@ -86,17 +87,23 @@ pub struct Item {
 }
 
 /// Builds the entry for `release` from the conventional changes in its range (newest
-/// first). A breaking change goes into the breaking sections only, when any is
-/// configured; every other change goes into each section listing its type. With a
-/// GitHub `slug`, commits, pull requests, and the compare view are linked.
+/// first). Changes whose subject matches an `exclude_commits` pattern are left out. A
+/// breaking change goes into the breaking sections only, when any is configured; every
+/// other change goes into each section listing its type. With a GitHub `slug`, commits,
+/// pull requests, and the compare view are linked.
 pub fn build_entry(
     release: &EntryRelease,
     changes: &[Change],
-    sections: &[SectionConfig],
+    config: &ChangelogConfig,
     slug: Option<&RepoSlug>,
 ) -> Entry {
+    let excluded = RegexSet::new(&config.exclude_commits).expect("validated by Config::parse");
+    let changes: Vec<&Change> = changes
+        .iter()
+        .filter(|change| !excluded.is_match(&change.subject))
+        .collect();
     let web_url = slug.map(RepoSlug::web_url);
-    let has_breaking_section = sections.iter().any(|section| section.breaking);
+    let has_breaking_section = config.sections.iter().any(|section| section.breaking);
     let release_notes = changes
         .iter()
         .rev()
@@ -108,7 +115,8 @@ pub fn build_entry(
             pull_request_url: pull_request_url(web_url.as_deref(), change.pull_request),
         })
         .collect();
-    let sections = sections
+    let sections = config
+        .sections
         .iter()
         .map(|section| Section {
             title: section.title.clone(),
@@ -318,7 +326,7 @@ mod tests {
 
     use super::*;
     use crate::commits::CommitId;
-    use crate::config::ChangelogConfig;
+    use crate::config::SectionConfig;
     use crate::release::TagTemplate;
     use crate::version::Channels;
 
@@ -331,6 +339,7 @@ mod tests {
         Change {
             commit: CommitId(id.into()),
             kind: kind.into(),
+            subject: format!("{kind}: {description}"),
             scope: None,
             description: description.into(),
             body: None,
@@ -365,12 +374,7 @@ mod tests {
             change("c1c1c1c1c1", "feat", "add batching"),
         ];
 
-        let entry = build_entry(
-            &release,
-            &changes,
-            &ChangelogConfig::default().sections,
-            None,
-        );
+        let entry = build_entry(&release, &changes, &ChangelogConfig::default(), None);
 
         assert_eq!(
             entry,
@@ -432,12 +436,7 @@ mod tests {
             },
         ];
 
-        let entry = build_entry(
-            &release,
-            &changes,
-            &ChangelogConfig::default().sections,
-            None,
-        );
+        let entry = build_entry(&release, &changes, &ChangelogConfig::default(), None);
 
         let rendered = render_markdown(&[entry]);
         assert_eq!(
@@ -466,13 +465,10 @@ mod tests {
             breaking_description: Some("`load` now returns a Result".into()),
             ..change("b2b2b2b2b2", "feat", "make load fallible")
         }];
-        let sections: Vec<SectionConfig> = ChangelogConfig::default()
-            .sections
-            .into_iter()
-            .filter(|section| !section.breaking)
-            .collect();
+        let mut config = ChangelogConfig::default();
+        config.sections.retain(|section| !section.breaking);
 
-        let entry = build_entry(&release, &changes, &sections, None);
+        let entry = build_entry(&release, &changes, &config, None);
 
         assert_eq!(
             render_markdown(&[entry]),
@@ -499,12 +495,7 @@ mod tests {
             },
         ];
 
-        let entry = build_entry(
-            &release,
-            &changes,
-            &ChangelogConfig::default().sections,
-            None,
-        );
+        let entry = build_entry(&release, &changes, &ChangelogConfig::default(), None);
 
         insta::assert_snapshot!(render_markdown(&[entry]), @r"
         ## 1.1.0 (2024-05-01)
@@ -547,7 +538,7 @@ mod tests {
         let entry = build_entry(
             &release,
             &changes,
-            &ChangelogConfig::default().sections,
+            &ChangelogConfig::default(),
             Some(&slug()),
         );
 
@@ -579,11 +570,11 @@ mod tests {
             body: Some("Details.".into()),
             ..change("a1a1a1a1a1", "release-note", "New batching API")
         }];
-        let sections = &ChangelogConfig::default().sections;
+        let config = &ChangelogConfig::default();
 
         let rendered = [
-            render_markdown(&[build_entry(&release, &changes, sections, Some(&slug()))]),
-            render_markdown(&[build_entry(&release, &changes, sections, None)]),
+            render_markdown(&[build_entry(&release, &changes, config, Some(&slug()))]),
+            render_markdown(&[build_entry(&release, &changes, config, None)]),
         ];
 
         assert_eq!(
@@ -613,12 +604,7 @@ mod tests {
             ..change("0123456789", "fix", "handle empty input")
         }];
 
-        let entry = build_entry(
-            &release,
-            &changes,
-            &ChangelogConfig::default().sections,
-            None,
-        );
+        let entry = build_entry(&release, &changes, &ChangelogConfig::default(), None);
 
         assert_eq!(
             render_markdown(&[entry]),
@@ -638,16 +624,62 @@ mod tests {
         };
         let changes = [change("0123456789", "docs", "fix typo")];
 
-        let entry = build_entry(
-            &release,
-            &changes,
-            &ChangelogConfig::default().sections,
-            None,
-        );
+        let entry = build_entry(&release, &changes, &ChangelogConfig::default(), None);
 
         assert_eq!(
             render_markdown(&[entry]),
             "## 1.1.0 (2024-05-01)\n\nNo notable changes.\n"
+        );
+    }
+
+    #[test]
+    fn commits_whose_subject_matches_an_exclude_pattern_are_left_out() {
+        let version = version("0.7.0");
+        let release = EntryRelease {
+            version: &version,
+            tag: "v0.7.0",
+            date: jiff::civil::date(2024, 5, 1),
+            previous_tag: None,
+            prerelease: false,
+        };
+        let changes = [
+            Change {
+                scope: Some("release".into()),
+                subject: "chore(release): update README version to 0.6.0".into(),
+                ..change("c4c4c4c4c4", "chore", "update README version to 0.6.0")
+            },
+            Change {
+                subject: "release-note: WIP draft".into(),
+                ..change("c3c3c3c3c3", "release-note", "WIP draft")
+            },
+            Change {
+                scope: Some("deps".into()),
+                subject: "chore(deps): bump junit".into(),
+                ..change("c2c2c2c2c2", "chore", "bump junit")
+            },
+            Change {
+                subject: "feat: add batching (#12)".into(),
+                pull_request: Some(12),
+                ..change("c1c1c1c1c1", "feat", "add batching")
+            },
+        ];
+        let mut config = ChangelogConfig::default();
+        config.sections.push(SectionConfig {
+            title: "Chores".into(),
+            breaking: false,
+            types: vec!["chore".into()],
+        });
+        config.exclude_commits = vec![r"^chore\(release\):".into(), "WIP".into()];
+
+        let entry = build_entry(&release, &changes, &config, None);
+
+        assert_eq!(
+            render_markdown(&[entry]),
+            "## 0.7.0 (2024-05-01)\n\n\
+             ### Features\n\n\
+             * add batching (#12) (c1c1c1c)\n\n\
+             ### Chores\n\n\
+             * **deps:** bump junit (c2c2c2c)\n"
         );
     }
 
@@ -676,7 +708,7 @@ mod tests {
         let entry = build_entry(
             &release,
             &changes,
-            &ChangelogConfig::default().sections,
+            &ChangelogConfig::default(),
             Some(&slug()),
         );
 
@@ -826,12 +858,7 @@ mod tests {
             },
         ];
 
-        let entry = build_entry(
-            &release,
-            &changes,
-            &ChangelogConfig::default().sections,
-            None,
-        );
+        let entry = build_entry(&release, &changes, &ChangelogConfig::default(), None);
 
         insta::assert_snapshot!(render_markdown(&[entry]), @r"
         ## 1.1.0 (2024-05-01)

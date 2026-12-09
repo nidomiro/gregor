@@ -48,6 +48,8 @@ pub struct Change {
     pub commit: CommitId,
     /// Conventional Commit type, e.g. `feat` or `release-note`.
     pub kind: String,
+    /// Subject line as written, e.g. `feat(core)!: add batching (#12)`.
+    pub subject: String,
     pub scope: Option<String>,
     /// Subject after `type(scope)!: `, without a trailing ` (#N)` added by GitHub.
     pub description: String,
@@ -68,6 +70,10 @@ pub struct Change {
 
 /// How gregor interprets a commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "parsed commits are consumed right away; boxing would allocate once per commit"
+)]
 pub enum ParsedCommit {
     /// A Conventional Commit, including `release-note` commits.
     Change(Change),
@@ -139,6 +145,7 @@ pub fn parse_commit(raw: &RawCommit) -> ParsedCommit {
     ParsedCommit::Change(Change {
         commit: raw.id.clone(),
         kind: commit.type_().as_str().to_lowercase(),
+        subject: subject.to_owned(),
         scope: commit.scope().map(|scope| scope.as_str().to_owned()),
         description: description.to_owned(),
         body: (!body.is_empty()).then_some(body),
@@ -247,6 +254,7 @@ mod tests {
                 ParsedCommit::Change(Change {
                     commit: CommitId("c1".into()),
                     kind: "feat".into(),
+                    subject: "feat(api): add search (#42)".into(),
                     scope: Some("api".into()),
                     description: "add search".into(),
                     body: None,
@@ -259,6 +267,7 @@ mod tests {
                 ParsedCommit::Change(Change {
                     commit: CommitId("c1".into()),
                     kind: "fix".into(),
+                    subject: "Fix: handle empty input".into(),
                     scope: None,
                     description: "handle empty input".into(),
                     body: None,
@@ -271,6 +280,7 @@ mod tests {
                 ParsedCommit::Change(Change {
                     commit: CommitId("c1".into()),
                     kind: "docs".into(),
+                    subject: "docs: mention (#tag) syntax".into(),
                     scope: None,
                     description: "mention (#tag) syntax".into(),
                     body: None,
@@ -283,6 +293,7 @@ mod tests {
                 ParsedCommit::Change(Change {
                     commit: CommitId("c1".into()),
                     kind: "chore".into(),
+                    subject: "chore: release (#abc)".into(),
                     scope: None,
                     description: "release (#abc)".into(),
                     body: None,
@@ -310,6 +321,7 @@ mod tests {
                 ParsedCommit::Change(Change {
                     commit: CommitId("c1".into()),
                     kind: "feat".into(),
+                    subject: "feat!: drop v1 API".into(),
                     scope: None,
                     description: "drop v1 API".into(),
                     body: None,
@@ -322,6 +334,7 @@ mod tests {
                 ParsedCommit::Change(Change {
                     commit: CommitId("c1".into()),
                     kind: "feat".into(),
+                    subject: "feat: new config".into(),
                     scope: None,
                     description: "new config".into(),
                     body: Some("Body text.".into()),
@@ -334,6 +347,7 @@ mod tests {
                 ParsedCommit::Change(Change {
                     commit: CommitId("c1".into()),
                     kind: "fix".into(),
+                    subject: "fix: parser".into(),
                     scope: None,
                     description: "parser".into(),
                     body: None,
@@ -346,6 +360,7 @@ mod tests {
                 ParsedCommit::Change(Change {
                     commit: CommitId("c1".into()),
                     kind: "fix".into(),
+                    subject: "fix: parser".into(),
                     scope: None,
                     description: "parser".into(),
                     body: Some("Body.".into()),
@@ -375,6 +390,7 @@ mod tests {
                 ParsedCommit::Change(Change {
                     commit: CommitId("c1".into()),
                     kind: "feat".into(),
+                    subject: "feat: batching (#7)".into(),
                     scope: None,
                     description: "batching".into(),
                     body: Some(
@@ -392,6 +408,7 @@ mod tests {
                 ParsedCommit::Change(Change {
                     commit: CommitId("c1".into()),
                     kind: "feat".into(),
+                    subject: "feat: batching".into(),
                     scope: None,
                     description: "batching".into(),
                     body: Some("BREAKING CHANGE: none\nthe old API keeps working.".into()),
@@ -404,6 +421,7 @@ mod tests {
                 ParsedCommit::Change(Change {
                     commit: CommitId("c1".into()),
                     kind: "feat".into(),
+                    subject: "feat: batching".into(),
                     scope: None,
                     description: "batching".into(),
                     body: Some("Adds a batching API.".into()),
@@ -426,6 +444,7 @@ mod tests {
             ParsedCommit::Change(Change {
                 commit: CommitId("c1".into()),
                 kind: "feat".into(),
+                subject: "feat(api)!: drop v1 (#3)".into(),
                 scope: Some("api".into()),
                 description: "drop v1".into(),
                 body: Some("Body line one.\nLine two.".into()),
@@ -448,6 +467,7 @@ mod tests {
             ParsedCommit::Change(Change {
                 commit: CommitId("c1".into()),
                 kind: RELEASE_NOTE_TYPE.into(),
+                subject: "release-note: New batching API".into(),
                 scope: None,
                 description: "New batching API".into(),
                 body: Some(
@@ -476,6 +496,7 @@ mod tests {
                 ParsedCommit::Change(Change {
                     commit: CommitId("c1".into()),
                     kind: "chore".into(),
+                    subject: "chore: prepare 2.0".into(),
                     scope: None,
                     description: "prepare 2.0".into(),
                     body: None,
@@ -488,6 +509,7 @@ mod tests {
                 ParsedCommit::Change(Change {
                     commit: CommitId("c1".into()),
                     kind: "chore".into(),
+                    subject: "chore: prepare 2.0".into(),
                     scope: None,
                     description: "prepare 2.0".into(),
                     body: None,
@@ -500,6 +522,7 @@ mod tests {
                 ParsedCommit::Change(Change {
                     commit: CommitId("c1".into()),
                     kind: "chore".into(),
+                    subject: "chore: prepare 2.0".into(),
                     scope: None,
                     description: "prepare 2.0".into(),
                     body: None,
@@ -512,6 +535,7 @@ mod tests {
                 ParsedCommit::Change(Change {
                     commit: CommitId("c1".into()),
                     kind: "chore".into(),
+                    subject: "chore: prepare 3.0".into(),
                     scope: None,
                     description: "prepare 3.0".into(),
                     body: None,

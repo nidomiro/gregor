@@ -332,6 +332,7 @@ sections = [
   { title = "Bug Fixes",          types = ["fix"] },
   { title = "Performance",        types = ["perf"] },
 ]
+exclude-commits = []                               # subject regexes left out of the notes
 
 [[files]]                                          # none by default
 path     = "pom.xml"

@@ -110,6 +110,9 @@ pub struct ChangelogConfig {
     /// Sections of a release entry in output order. A change goes into every matching
     /// section; commit types without a section are left out.
     pub sections: Vec<SectionConfig>,
+    /// Regexes matched against commit subjects; matching commits are left out of the
+    /// release notes. Versioning still counts them.
+    pub exclude_commits: Vec<String>,
 }
 
 impl Default for ChangelogConfig {
@@ -126,6 +129,7 @@ impl Default for ChangelogConfig {
                 section("Bug Fixes", false, &["fix"]),
                 section("Performance", false, &["perf"]),
             ],
+            exclude_commits: Vec::new(),
         }
     }
 }
@@ -302,6 +306,8 @@ pub enum ConfigProblem {
     ReleaseNoteBump,
     #[error("changelog.sections: section `{0}` matches nothing; set `types` or `breaking = true`")]
     EmptySection(String),
+    #[error("changelog.exclude-commits: invalid regex `{pattern}`: {message}")]
+    InvalidExcludePattern { pattern: String, message: String },
     #[error("files: `{path}`: unknown channel `{channel}`")]
     UnknownFileChannel { path: String, channel: String },
     #[error("files: `{path}`: unknown placeholder `{{{placeholder}}}` in format")]
@@ -417,6 +423,14 @@ impl Config {
         for section in &self.changelog.sections {
             if !section.breaking && section.types.is_empty() {
                 problems.push(ConfigProblem::EmptySection(section.title.clone()));
+            }
+        }
+        for pattern in &self.changelog.exclude_commits {
+            if let Err(error) = regex::Regex::new(pattern) {
+                problems.push(ConfigProblem::InvalidExcludePattern {
+                    pattern: pattern.clone(),
+                    message: error.to_string(),
+                });
             }
         }
         for file in &self.files {
@@ -613,6 +627,7 @@ mod tests {
               { title = "Breaking", breaking = true },
               { title = "Fixes", types = ["fix", "deps"] },
             ]
+            exclude-commits = ['^chore\(release\):', 'WIP']
 
             [[files]]
             path = "pom.xml"
@@ -669,6 +684,7 @@ mod tests {
                             types: vec!["fix".into(), "deps".into()],
                         },
                     ],
+                    exclude_commits: vec![r"^chore\(release\):".into(), "WIP".into()],
                 },
                 files: vec![
                     FileConfig {
@@ -737,6 +753,7 @@ mod tests {
 
                 [changelog]
                 sections = [{ title = "Misc" }]
+                exclude-commits = ['^chore(', 'ok']
                 "#
             ),
             vec![
@@ -761,6 +778,12 @@ mod tests {
                 ConfigProblem::BranchMaxBumpNone("main".into()),
                 ConfigProblem::ReleaseNoteBump,
                 ConfigProblem::EmptySection("Misc".into()),
+                ConfigProblem::InvalidExcludePattern {
+                    pattern: "^chore(".into(),
+                    message: regex::Regex::new(&String::from("^chore("))
+                        .unwrap_err()
+                        .to_string(),
+                },
             ]
         );
     }
